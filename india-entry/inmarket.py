@@ -1,0 +1,687 @@
+"""inmarket: the Indian-market basics every skill in this pack shares. Standard library only.
+
+    IST clock        India Standard Time is UTC+5:30 all year (no daylight saving), worked
+                     out here so the computer's own time zone never matters.
+    NSE / BSE clock  normal market 09:15 to 15:30 IST, Monday to Friday, minus the exchange
+                     holidays below. Pre-open (09:00 to 09:15) is not a trading session for
+                     these tools. BSE keeps the same equity holidays and hours as NSE.
+    Symbols          RELIANCE -> RELIANCE.NS (NSE, the default), NSE:RELIANCE, RELIANCE.BO
+                     or BSE:RELIANCE -> BSE, a 6-digit BSE scrip code (500325) -> 500325.BO.
+                     M&M and BAJAJ-AUTO keep their & and -. Index quotes: ^NSEI, ^BSESN.
+    Tick size        NSE cash market, from April 15 2025 (NSE circulars CMTR/66133 and later):
+                     under Rs 250: 0.01, 250 to 1,000: 0.05, 1,000 to 5,000: 0.10,
+                     5,000 to 10,000: 0.50, 10,000 to 20,000: 1.00, above 20,000: 5.00.
+                     NSE sets each stock's tick monthly from a past close, so a stock near a
+                     boundary can carry the other tick: pass the real one with --tick.
+    Charges          intraday equity (MIS-style, bought and sold the same day): STT 0.025% on
+                     the sell side, exchange transaction charge (NSE 0.00297% + IPFT 0.0001%,
+                     BSE 0.00375%) on both sides, SEBI fee Rs 10 a crore on both sides, stamp
+                     duty 0.003% on the buy side, GST 18% on brokerage + exchange + SEBI fee,
+                     and brokerage (default: the lower of Rs 20 and 0.03% an executed order).
+                     All of them can be overridden in trader-india/config.json "charges".
+    Data             Yahoo Finance's free chart JSON for .NS and .BO symbols: unofficial,
+                     delayed, can lag or change. Never an order feed.
+
+This file is copied into every skill folder (tools/sync_common.py); edit common/inmarket.py.
+"""
+
+import datetime
+import gzip
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+VERSION = "1.0.0"
+UA = "Mozilla/5.0 (compatible; day-trader-skill-india/1.0)"
+DATA_DIR = "trader-india"
+IST = datetime.timedelta(hours=5, minutes=30)
+EPOCH = datetime.datetime(1970, 1, 1)
+OPEN = datetime.time(9, 15)
+CLOSE = datetime.time(15, 30)
+PRE_OPEN = datetime.time(9, 0)
+BAR = 300                       # seconds in a 5-minute bar
+SESSION_BARS = 75               # 09:15 to 15:30 in 5-minute bars
+OPEN_MIN = 9 * 60 + 15
+CLOSE_MIN = 15 * 60 + 30
+
+# NSE trading holidays (equity segment), as published by NSE for 2026 (circular of Dec 2025,
+# cross-checked against broker calendars on 2026-12-12). Weekend holidays are left out: the
+# market is shut anyway. BSE follows the same list.
+HOLIDAYS = {
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+}
+# Special sessions these tools do not trade: Muhurat trading is about an hour on Diwali,
+# usually on a holiday or weekend, at times NSE announces in a circular each year.
+SPECIAL_SESSIONS = {
+    "2026-11-08": "Muhurat trading (Diwali Laxmi Pujan), a short special session",
+}
+KNOWN_YEARS = {2026}            # years whose holiday list is loaded; add more with holidays.json
+HOLIDAYS_FILE = os.path.join(DATA_DIR, "holidays.json")
+
+TICKS = [  # (up to and including this price, tick) for the NSE cash market
+    (Decimal("250"), Decimal("0.01")),   # strictly under 250 is 0.01; 250 itself is 0.05
+    (Decimal("1000"), Decimal("0.05")),
+    (Decimal("5000"), Decimal("0.10")),
+    (Decimal("10000"), Decimal("0.50")),
+    (Decimal("20000"), Decimal("1.00")),
+]
+TOP_TICK = Decimal("5.00")
+
+CHARGES = {
+    "brokerage_flat": 20.0,        # rupees an executed order, at most
+    "brokerage_pct": 0.03,         # percent of the order value, if that is lower
+    "stt_sell_pct": 0.025,         # intraday equity, sell side
+    "txn_pct": {"NSE": 0.00307, "BSE": 0.00375},   # NSE 0.00297 + IPFT 0.0001
+    "sebi_per_crore": 10.0,        # both sides
+    "stamp_buy_pct": 0.003,        # intraday equity, buy side
+    "gst_pct": 18.0,               # on brokerage + exchange charge + SEBI fee
+}
+
+
+class MarketError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- IST clock
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
+
+
+def to_ist(utc):
+    return utc.replace(tzinfo=None) + IST
+
+
+def ist_to_utc(local):
+    return local.replace(tzinfo=None) - IST
+
+
+def utc_of(ts):
+    return EPOCH + datetime.timedelta(seconds=int(ts))
+
+
+def ts_of(utc):
+    return int((utc.replace(tzinfo=None) - EPOCH).total_seconds())
+
+
+def ist_of_ts(ts):
+    return to_ist(utc_of(ts))
+
+
+def iso(utc):
+    return utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_now(text):
+    """--now -> naive UTC. "2026-12-14 09:45" (or ...T09:45, or 09:45 for today) is IST;
+    an explicit offset or Z makes it absolute. Empty -> the real clock."""
+    if not text:
+        return utc_now()
+    t = str(text).strip()
+    if t.upper().endswith(" IST"):
+        t = t[:-4].strip()
+    if re.match(r"^\d{1,2}:\d{2}$", t):
+        t = "%s %s" % (to_ist(utc_now()).date().isoformat(), t.zfill(5))
+    t = t.replace("Z", "+00:00")
+    try:
+        dt = datetime.datetime.fromisoformat(t)
+    except ValueError:
+        raise MarketError('--now wants an IST time like "2026-12-14 09:45" (or ...Z for UTC)')
+    if dt.tzinfo is None:
+        return ist_to_utc(dt)
+    return (dt - dt.utcoffset()).replace(tzinfo=None)
+
+
+def parse_utc(text):
+    if not text:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return dt
+
+
+def parse_hhmm(text, what="time"):
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text or ""))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise MarketError("%s wants an IST time like 15:10, not %r" % (what, text))
+    return datetime.time(int(m.group(1)), int(m.group(2)))
+
+
+def parse_clock(text, what="time"):
+    """'9:35 AM', '09:35', '2:05 PM', '14:05' -> time. A bare 1 to 3 o'clock means p.m.
+    (the session ends at 15:30)."""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*(?:([AaPp])\.?\s*[Mm]\.?)?\s*$", str(text or ""))
+    if not m:
+        raise MarketError("%s wants an IST time like 9:35 AM or 14:05, not %r" % (what, text))
+    h, mi, ap = int(m.group(1)), int(m.group(2)), (m.group(3) or "").lower()
+    if mi > 59 or h > 23 or (ap and not 1 <= h <= 12):
+        raise MarketError("%s %r is not a clock time" % (what, text))
+    if ap == "p" and h != 12:
+        h += 12
+    elif ap == "a" and h == 12:
+        h = 0
+    elif not ap and 1 <= h <= 3:
+        h += 12
+    return datetime.time(h, mi)
+
+
+def hm(t):
+    return "%02d:%02d" % (t.hour, t.minute)
+
+
+def ampm(t):
+    h = t.hour % 12 or 12
+    return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
+
+
+def clock12(minutes):
+    h, m = divmod(int(minutes), 60)
+    return "%d:%02d %s" % (h % 12 or 12, m, "AM" if h < 12 else "PM")
+
+
+def clock24(minutes):
+    return "%02d:%02d" % divmod(int(minutes), 60)
+
+
+def day_label(d):
+    return "%s %s" % (d.strftime("%a"), d.isoformat())
+
+
+# ---------------------------------------------------------------- the NSE calendar
+
+def use_holidays_file(path=None):
+    """Merge a holidays file: {"years": [2027], "holidays": {"2027-01-26": "Republic Day"},
+    "special_sessions": {...}}. Use it when NSE publishes a new year's list. Returns the years added."""
+    path = path or HOLIDAYS_FILE
+    if not path or not os.path.exists(path):
+        return []
+    doc = read_json(path, "holidays file")
+    if not isinstance(doc, dict):
+        raise MarketError("%s should be {\"years\": [...], \"holidays\": {...}}" % path)
+    def day(d):
+        try:
+            return datetime.date.fromisoformat(str(d)).isoformat()
+        except ValueError:
+            raise MarketError("%s: %r is not a date like 2027-01-26" % (path, d))
+    for d, name in (doc.get("holidays") or {}).items():
+        HOLIDAYS[day(d)] = str(name)
+    for d, name in (doc.get("special_sessions") or {}).items():
+        SPECIAL_SESSIONS[day(d)] = str(name)
+    years = [int(y) for y in doc.get("years") or []]
+    KNOWN_YEARS.update(years)
+    return years
+
+
+def trading_day(d):
+    """(is_trading_day, reason) for the normal market."""
+    k = d.isoformat()
+    if d.weekday() >= 5:
+        why = "weekend"
+        if k in SPECIAL_SESSIONS:
+            why += "; %s only, which these tools do not trade" % SPECIAL_SESSIONS[k]
+        return False, why
+    if k in HOLIDAYS:
+        return False, "NSE holiday: " + HOLIDAYS[k]
+    if k in SPECIAL_SESSIONS:
+        return False, "%s only, which these tools do not trade" % SPECIAL_SESSIONS[k]
+    return True, ""
+
+
+def session(d):
+    """(open, close) IST times of the normal market, or None when it is shut all day."""
+    return (OPEN, CLOSE) if trading_day(d)[0] else None
+
+
+def calendar_known(d):
+    return d.year in KNOWN_YEARS
+
+
+def calendar_note(d):
+    if calendar_known(d):
+        return ""
+    return ("The NSE holiday list for %d is not loaded (this pack ships %s). When NSE publishes it, put it "
+            "in %s; until then a holiday can look like a trading day."
+            % (d.year, ", ".join(map(str, sorted(KNOWN_YEARS))), HOLIDAYS_FILE))
+
+
+def next_open(d, after_time=None):
+    """The next normal-market open on or after day d (after d if after_time is past the open)."""
+    if after_time is not None and session(d) and after_time < OPEN:
+        return "%s 09:15" % d.isoformat()
+    nd = d + datetime.timedelta(days=1)
+    for _ in range(20):
+        if session(nd):
+            return "%s 09:15" % nd.isoformat()
+        nd += datetime.timedelta(days=1)
+    return None
+
+
+def trading_days_back(today, n):
+    out, d = [], today
+    for _ in range(n * 3 + 20):
+        if session(d):
+            out.append(d)
+            if len(out) == n:
+                break
+        d -= datetime.timedelta(days=1)
+    return out
+
+
+# ---------------------------------------------------------------- symbols
+
+NSE_SYM = re.compile(r"^[A-Z0-9][A-Z0-9&\-]{0,19}$")
+BSE_CODE = re.compile(r"^\d{6}$")
+
+
+def normalize(sym, default="NSE"):
+    """Any way a user writes an Indian ticker -> the Yahoo symbol (RELIANCE.NS, 500325.BO)."""
+    s = str(sym or "").strip().upper().replace(" ", "")
+    if not s:
+        raise MarketError("no ticker given")
+    if s.startswith("^"):
+        if not re.match(r"^\^[A-Z0-9.\-]{2,15}$", s):
+            raise MarketError("%r is not an index symbol like ^NSEI" % sym)
+        return s
+    exch = None
+    m = re.match(r"^(NSE|BSE)[:_](.+)$", s)
+    if m:
+        exch, s = m.group(1), m.group(2)
+    elif s.endswith(".NS"):
+        exch, s = "NSE", s[:-3]
+    elif s.endswith(".BO"):
+        exch, s = "BSE", s[:-3]
+    if exch is None:
+        exch = "BSE" if BSE_CODE.match(s) else (default or "NSE").upper()
+    if exch == "NSE" and BSE_CODE.match(s):
+        raise MarketError("%s is a BSE scrip code; NSE uses names like RELIANCE" % s)
+    if not NSE_SYM.match(s):
+        raise MarketError("%r does not look like an NSE or BSE ticker (RELIANCE, M&M, BAJAJ-AUTO, 500325)" % sym)
+    return s + (".NS" if exch == "NSE" else ".BO")
+
+
+def exchange_of(ysym):
+    return "BSE" if str(ysym).upper().endswith(".BO") else "NSE"
+
+
+def display(ysym):
+    """RELIANCE.NS -> NSE:RELIANCE."""
+    s = str(ysym).upper()
+    if s.startswith("^"):
+        return s
+    return "%s:%s" % (exchange_of(s), s.rsplit(".", 1)[0])
+
+
+def yq(ysym):
+    """URL-quote a Yahoo symbol (M&M.NS -> M%26M.NS)."""
+    return urllib.parse.quote(str(ysym).upper(), safe=".^-")
+
+
+# ---------------------------------------------------------------- tick size and money
+
+def D(x, what="a number"):
+    try:
+        if isinstance(x, Decimal):
+            return x
+        if isinstance(x, float):
+            return Decimal(repr(x))
+        return Decimal(str(x).strip().lstrip("₹").replace("Rs", "").replace(",", "").strip())
+    except Exception:
+        raise MarketError("%s is not a number: %r" % (what, x))
+
+
+def tick_for(price, override=None):
+    """The NSE cash-market tick for a price (see the module docstring)."""
+    if override:
+        t = D(override, "--tick")
+        if t <= 0:
+            raise MarketError("--tick must be above 0")
+        return t
+    p = D(price)
+    if p < TICKS[0][0]:
+        return TICKS[0][1]
+    for top, tick in TICKS[1:]:
+        if p <= top:
+            return tick
+    return TOP_TICK
+
+
+def _to_tick(x, tick, mode):
+    x, tick = D(x), D(tick)
+    return ((x / tick).quantize(Decimal(1), rounding=mode) * tick).quantize(Decimal("0.01"))
+
+
+def tick_down(x, tick):
+    return _to_tick(x, tick, ROUND_FLOOR)
+
+
+def tick_up(x, tick):
+    return _to_tick(x, tick, ROUND_CEILING)
+
+
+def tick_near(x, tick):
+    return _to_tick(x, tick, ROUND_HALF_UP)
+
+
+def on_tick(x, tick):
+    x, tick = D(x), D(tick)
+    return (x / tick) == (x / tick).to_integral_value()
+
+
+def paise(x):
+    return D(x).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def group_in(n):
+    """1234567 -> '12,34,567' (Indian digit grouping)."""
+    s = str(int(n))
+    neg = s.startswith("-")
+    s = s.lstrip("-")
+    if len(s) > 3:
+        head, tail = s[:-3], s[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        s = ",".join(parts + [tail])
+    return ("-" if neg else "") + s
+
+
+def inr(x, decimals=2):
+    """Rupees with Indian grouping: Rs 1,23,456.70 -> '₹1,23,456.70'."""
+    v = D(x).quantize(Decimal(1) if decimals == 0 else Decimal("0.01"), rounding=ROUND_HALF_UP)
+    neg = v < 0
+    v = abs(v)
+    whole = int(v)
+    frac = ("%.2f" % (v - whole))[1:] if decimals else ""
+    return ("-" if neg else "") + "₹" + group_in(whole) + frac
+
+
+def px(x):
+    """A price for sentences: 1,234.50 (no rupee sign)."""
+    v = D(x).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return group_in(int(v)) + ("%.2f" % (v - int(v)))[1:]
+
+
+# ---------------------------------------------------------------- charges
+
+def charge_rates(cfg=None):
+    rates = json.loads(json.dumps(CHARGES))
+    over = (cfg or {}).get("charges") if isinstance(cfg, dict) else None
+    for k, v in (over or {}).items():
+        if k == "txn_pct" and isinstance(v, dict):
+            rates["txn_pct"].update(v)
+        elif k in rates:
+            rates[k] = v
+    return rates
+
+
+def brokerage(value, rates):
+    flat, pct = rates.get("brokerage_flat"), rates.get("brokerage_pct")
+    cands = []
+    if flat is not None:
+        cands.append(float(flat))
+    if pct is not None:
+        cands.append(float(value) * float(pct) / 100.0)
+    return min(cands) if cands else 0.0
+
+
+def intraday_charges(buy_value, sell_value, exchange="NSE", cfg=None):
+    """Estimated charges for one intraday round trip (one buy order, one sell order), in rupees.
+    An estimate: the contract note rounds some items and your broker's plan may differ."""
+    r = charge_rates(cfg)
+    b, s = float(buy_value), float(sell_value)
+    turnover = b + s
+    brk = brokerage(b, r) + brokerage(s, r)
+    stt = s * float(r["stt_sell_pct"]) / 100.0
+    txn = turnover * float(r["txn_pct"].get(exchange, r["txn_pct"]["NSE"])) / 100.0
+    sebi = turnover * float(r["sebi_per_crore"]) / 1e7
+    stamp = b * float(r["stamp_buy_pct"]) / 100.0
+    gst = (brk + txn + sebi) * float(r["gst_pct"]) / 100.0
+    total = brk + stt + txn + sebi + stamp + gst
+    return {"brokerage": round(brk, 2), "stt": round(stt, 2), "exchange": round(txn, 2),
+            "sebi": round(sebi, 2), "stamp_duty": round(stamp, 2), "gst": round(gst, 2),
+            "total": round(total, 2)}
+
+
+# ---------------------------------------------------------------- files
+
+def read_text(path):
+    if path.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return fh.read()
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def read_json(path, what="file", required=True, default=None):
+    if not path or not os.path.exists(path):
+        if required:
+            raise MarketError("no %s at %s" % (what, path))
+        return default
+    try:
+        return json.loads(read_text(path))
+    except ValueError as e:
+        raise MarketError("%s is not valid JSON: %s" % (path, e))
+
+
+def write_json(path, doc, indent=2):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=indent, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def read_config(path, defaults):
+    cfg = dict(defaults)
+    doc = read_json(path, "config", required=False, default={}) if path else {}
+    if not isinstance(doc, dict):
+        raise MarketError("%s should be a JSON object" % path)
+    cfg.update({k: v for k, v in doc.items() if v is not None or k in defaults})
+    return cfg
+
+
+# ---------------------------------------------------------------- Yahoo
+
+YAHOO_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
+BACKOFF = 5.0
+_sleep = time.sleep           # tests swap these
+_opener = None
+
+
+def http_get(url, timeout=20, accept="*/*"):
+    if _opener is not None:
+        return _opener(url)
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def yahoo_get(path):
+    """GET a Yahoo path: query2 first, query1 on a 429 or 5xx, one more round after a pause
+    on a 429. Yahoo's own JSON error body (an unknown ticker) is returned for the caller."""
+    last = "no answer"
+    for attempt in (0, 1):
+        saw_429 = False
+        for host in YAHOO_HOSTS:
+            try:
+                return http_get(host + path)
+            except urllib.error.HTTPError as e:
+                last = "HTTP %d" % e.code
+                body = ""
+                try:
+                    if 400 <= e.code < 500 and e.code != 429:
+                        body = e.read().decode("utf-8", "replace")
+                except Exception:
+                    body = ""
+                finally:
+                    e.close()
+                if e.code == 429:
+                    saw_429 = True
+                    continue
+                if e.code >= 500:
+                    continue
+                if body.strip().startswith("{"):
+                    return body
+                raise MarketError("Yahoo answered %s for %s" % (last, path.split("?")[0]))
+            except (urllib.error.URLError, OSError) as e:
+                last = "could not connect: %s" % (getattr(e, "reason", e),)
+                continue
+        if attempt == 0 and saw_429:
+            _sleep(BACKOFF)
+            continue
+        break
+    raise MarketError("Yahoo did not answer (%s): wait a minute and try again" % last)
+
+
+def chart_path(ysym, rng, interval):
+    return "/v8/finance/chart/%s?range=%s&interval=%s" % (yq(ysym), rng, interval)
+
+
+def spark_path(ysyms, rng, interval):
+    return "/v7/finance/spark?symbols=%s&range=%s&interval=%s" % (",".join(yq(s) for s in ysyms), rng, interval)
+
+
+def chart_range(day, today, interval):
+    """The smallest Yahoo range that still holds `day`'s session."""
+    back = (today - day).days
+    if back <= 0:
+        return "1d"
+    if back <= 6:
+        return "5d"
+    if interval == "1m":
+        raise MarketError("Yahoo keeps 1-minute bars for about a week: use 5-minute bars for %s" % day)
+    if back <= 28:
+        return "1mo"
+    if back <= 58:
+        return "60d"
+    raise MarketError("Yahoo keeps 5-minute bars for about 60 days: %s is too far back" % day)
+
+
+def series(res):
+    """One Yahoo chart result -> {t, o, h, l, c, v, meta} as plain lists."""
+    q = ((res.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    t = res.get("timestamp") or []
+    n = len(t)
+
+    def col(k):
+        v = q.get(k)
+        return list(v) + [None] * (n - len(v)) if isinstance(v, list) else [None] * n
+    return {"t": list(t), "o": col("open"), "h": col("high"), "l": col("low"), "c": col("close"),
+            "v": col("volume"), "meta": res.get("meta") or {}}
+
+
+def parse_chart(text_or_doc, ysym=""):
+    """v8 chart JSON -> series. Raises MarketError on Yahoo's 'no data' answers."""
+    try:
+        doc = json.loads(text_or_doc) if isinstance(text_or_doc, str) else text_or_doc
+        chart = doc["chart"]
+    except (ValueError, KeyError, TypeError):
+        raise MarketError("Yahoo returned something unexpected for %s" % ysym)
+    res = chart.get("result")
+    if not res:
+        err = chart.get("error") or {}
+        raise MarketError("Yahoo has no data for %s: %s" % (ysym, err.get("description") or "unknown ticker"))
+    return series(res[0])
+
+
+def parse_spark(text_or_doc):
+    """Spark JSON -> {YAHOO_SYMBOL: series}. Unknown symbols are simply missing."""
+    doc = json.loads(text_or_doc) if isinstance(text_or_doc, str) else text_or_doc
+    sp = doc.get("spark") if isinstance(doc, dict) else None
+    if not isinstance(sp, dict):
+        raise MarketError("Yahoo's spark answer is not the shape this tool knows")
+    out = {}
+    for item in sp.get("result") or []:
+        resp = item.get("response") or []
+        if not resp:
+            continue
+        sym = (item.get("symbol") or (resp[0].get("meta") or {}).get("symbol") or "").upper()
+        if sym:
+            out[sym] = series(resp[0])
+    if sp.get("error") and not out:
+        err = sp["error"]
+        raise MarketError("Yahoo spark: %s" % (err.get("description") or err.get("code") or err))
+    return out
+
+
+def bars_of(ser):
+    """series -> [{t, o, h, l, c, v}] with null closes dropped (a missing o/h/l takes the close)."""
+    out = []
+    for i, t in enumerate(ser["t"]):
+        c = ser["c"][i]
+        if t is None or c is None:
+            continue
+        o, h, lo = ser["o"][i], ser["h"][i], ser["l"][i]
+        out.append({"t": int(t), "o": float(c if o is None else o), "h": float(c if h is None else h),
+                    "l": float(c if lo is None else lo), "c": float(c), "v": int(ser["v"][i] or 0)})
+    return out
+
+
+def session_slots(bars, day, step=BAR, cutoff=None):
+    """{slot: bar} for one IST normal-market session: on the bar grid, between 09:15 and 15:30,
+    and (with cutoff, a naive IST datetime) complete by then. Yahoo's live tick is dropped."""
+    open_dt = datetime.datetime.combine(day, OPEN)
+    close_dt = datetime.datetime.combine(day, CLOSE)
+    out = {}
+    for b in bars:
+        if b["t"] % step:
+            continue
+        et = ist_of_ts(b["t"])
+        if et.date() != day or not (open_dt <= et < close_dt):
+            continue
+        end = et + datetime.timedelta(seconds=step)
+        if cutoff is not None and end > cutoff:
+            continue
+        slot = int((et - open_dt).total_seconds()) // step
+        out[slot] = dict(b, ist=et, end=end, slot=slot)
+    return out
+
+
+def chart_symbol_ok(meta, ysym):
+    got = str((meta or {}).get("symbol") or "").upper()
+    return not got or got == str(ysym).upper()
+
+
+def offline_chart_file(path, ysym, suffixes=("",)):
+    """A file, or a folder holding <SYMBOL><suffix>.json(.gz) (RELIANCE.NS.json, RELIANCE.json)."""
+    if os.path.isdir(path):
+        base = ysym.upper()
+        for stem in (base, base.rsplit(".", 1)[0]):
+            for suf in suffixes:
+                for ext in (".json", ".json.gz"):
+                    p = os.path.join(path, stem + suf + ext)
+                    if os.path.exists(p):
+                        return p
+        raise MarketError("no offline chart for %s in %s (want %s.json)" % (ysym, path, base))
+    if not os.path.exists(path):
+        raise MarketError("no offline file %s" % path)
+    return path

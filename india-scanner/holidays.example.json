@@ -1,0 +1,10 @@
+{
+  "_readme": "Template. When NSE publishes next year's trading holidays (usually in December), copy this to trader-india/holidays.json, add the year to \"years\" and every date to \"holidays\". Leave \"years\" empty until the list is complete: a year listed here is treated as fully known. Dates below are placeholders to show the format, not real holidays.",
+  "years": [],
+  "holidays": {
+    "YYYY-MM-DD": "name of the holiday"
+  },
+  "special_sessions": {
+    "YYYY-MM-DD": "Muhurat trading (Diwali), evening only"
+  }
+}

@@ -1,0 +1,69 @@
+"""The pack as a whole: one shared module, valid skill files, and no code that can place an order."""
+
+import filecmp
+import json
+import os
+import re
+import unittest
+
+from helpers import ROOT, TOOLS
+
+SKILLS = sorted(TOOLS.values())
+ORDER_WORDS = re.compile(r"place_order|submit_order|placeOrder|kiteconnect|smartapi|order_place|/orders\b|"
+                         r"api\.kite\.trade|upstox|dhan|angelone|fyers|alpaca|ibkr", re.I)
+
+
+def files(ext):
+    for d in SKILLS + ["common", "tools"]:
+        folder = os.path.join(ROOT, d)
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(ext):
+                yield os.path.join(folder, name)
+
+
+class Repo(unittest.TestCase):
+    def test_shared_module_is_in_sync(self):
+        src = os.path.join(ROOT, "common", "inmarket.py")
+        for d in SKILLS:
+            self.assertTrue(filecmp.cmp(src, os.path.join(ROOT, d, "inmarket.py"), shallow=False),
+                            "%s/inmarket.py differs: run python3 tools/sync_common.py" % d)
+
+    def test_skill_frontmatter(self):
+        for d in SKILLS:
+            with open(os.path.join(ROOT, d, "SKILL.md"), encoding="utf-8") as fh:
+                text = fh.read()
+            m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+            self.assertIsNotNone(m, d)
+            head = m.group(1)
+            self.assertRegex(head, r"(?m)^name: %s$" % re.escape(d))
+            self.assertRegex(head, r"(?m)^description: ")
+            self.assertRegex(head, r"(?m)^argument-hint: ")
+            self.assertIn("${CLAUDE_SKILL_DIR}", text)
+
+    def test_no_broker_or_order_code(self):
+        for path in list(files(".py")) + list(files(".md")) + list(files(".json")):
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIsNone(ORDER_WORDS.search(text), "%s mentions %s" % (path, ORDER_WORDS.search(text)))
+
+    def test_only_known_hosts(self):
+        allowed = {"query1.finance.yahoo.com", "query2.finance.yahoo.com", "archives.nseindia.com",
+                   "nsearchives.nseindia.com", "www.niftyindices.com", "niftyindices.com", "www.nseindia.com"}
+        for path in files(".py"):
+            with open(path, encoding="utf-8") as fh:
+                for host in re.findall(r"https?://([a-z0-9.\-]+)", fh.read()):
+                    self.assertIn(host, allowed, "%s talks to %s" % (path, host))
+
+    def test_json_examples_parse(self):
+        for path in files(".json"):
+            with open(path, encoding="utf-8") as fh:
+                json.load(fh)
+
+    def test_plugin_manifest(self):
+        with open(os.path.join(ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
+            plugin = json.load(fh)
+        self.assertEqual(plugin["name"], "day-trader-skill-india")
+
+
+if __name__ == "__main__":
+    unittest.main()

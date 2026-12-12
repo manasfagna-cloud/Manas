@@ -1,0 +1,12 @@
+{
+  "_readme": "Copy to trader-india/alerts.json, or build it with alerts.py add. Times are IST. An alert never places an order.",
+  "rules": [
+    {"id": "opening-bell", "type": "opening_bell"},
+    {"id": "reliance-ns-plan-stop", "symbol": "RELIANCE.NS", "type": "stop", "price": 1256.20, "note": "plan stop", "date": "2026-12-14"},
+    {"id": "reliance-ns-plan-target", "symbol": "RELIANCE.NS", "type": "target", "price": 1286.40, "note": "plan target", "date": "2026-12-14"},
+    {"id": "reliance-ns-flat-by", "symbol": "RELIANCE.NS", "type": "time", "at": "15:10", "label": "flat by", "date": "2026-12-14"},
+    {"id": "tcs-ns-above-3500", "symbol": "TCS.NS", "type": "above", "price": 3500, "rearm": true},
+    {"id": "infy-ns-pct_move-3", "symbol": "INFY.NS", "type": "pct_move", "pct": 3, "direction": "down"},
+    {"id": "nifty-pct_move-1", "symbol": "^NSEI", "type": "pct_move", "pct": 1}
+  ]
+}

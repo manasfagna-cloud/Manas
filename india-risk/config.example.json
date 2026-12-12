@@ -1,0 +1,25 @@
+{
+  "_readme": "Copy to trader-india/config.json and edit. Rupee limits are yours to set; these are examples, not advice.",
+  "capital_inr": 200000,
+  "cash_buffer_pct": 10,
+  "max_position_pct": 50,
+  "max_order_inr": 100000,
+  "min_order_inr": 1000,
+  "max_loss_per_trade_inr": 1000,
+  "max_daily_loss_inr": 3000,
+  "max_trades_per_day": 3,
+  "min_reward_risk": 1.0,
+  "require_stop": true,
+  "no_entries_before": "09:30",
+  "no_entries_after": "15:00",
+  "flat_by": "15:10",
+  "blocked": [],
+  "allow_short": false,
+  "allow_leverage": false,
+  "leverage": 1,
+  "exchange": "NSE",
+  "charges": {
+    "brokerage_flat": 20,
+    "brokerage_pct": 0.03
+  }
+}
