@@ -20,13 +20,18 @@
                      and brokerage (default: the lower of Rs 20 and 0.03% an executed order).
                      All of them can be overridden in trader-india/config.json "charges".
     Data             Yahoo Finance's free chart JSON for .NS and .BO symbols: unofficial,
-                     delayed, can lag or change. Never an order feed.
+                     delayed, can lag or change. Never an order feed. Exchange filings (news,
+                     results) come from NSE's website JSON (www.nseindia.in, NSE's domain since
+                     November 2026, with www.nseindia.com as a fallback) and BSE's
+                     (api.bseindia.com): public, unofficial, undocumented, and they can refuse
+                     scripts or change without notice.
 
 This file is copied into every skill folder (tools/sync_common.py); edit common/inmarket.py.
 """
 
 import datetime
 import gzip
+import http.cookiejar
 import json
 import os
 import re
@@ -685,3 +690,119 @@ def offline_chart_file(path, ysym, suffixes=("",)):
     if not os.path.exists(path):
         raise MarketError("no offline file %s" % path)
     return path
+
+
+# ---------------------------------------------------------------- NSE / BSE websites
+
+NSE_HOSTS = ("https://www.nseindia.in", "https://www.nseindia.com")
+NSE_ARCHIVES = "https://nsearchives.nseindia.com"
+BSE_API = "https://api.bseindia.com/BseIndiaAPI/api"
+BSE_SITE = "https://www.bseindia.com/"
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+EXCHANGE_PAUSE = 1.0          # seconds between calls to one exchange website
+_jar = http.cookiejar.CookieJar()
+_web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_jar))
+_warm = set()
+
+
+def _web_get(url, headers, timeout=25):
+    if _opener is not None:
+        return _opener(url)
+    req = urllib.request.Request(url, headers=headers)
+    with _web.open(req, timeout=timeout) as r:
+        data = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            data = gzip.decompress(data)
+        return data.decode("utf-8", "replace")
+
+
+def _qs(params):
+    return urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v is not None})
+
+
+def nse_get(path, params=None):
+    """JSON from NSE's website API (/api/<path>). NSE answers only after its home page has set
+    cookies, so the first call to a host loads that page. Tries www.nseindia.in, then .com."""
+    last = "no answer"
+    for host in NSE_HOSTS:
+        headers = {"User-Agent": BROWSER_UA, "Accept": "application/json, text/plain, */*",
+                   "Accept-Language": "en-IN,en;q=0.9", "Referer": host + "/"}
+        try:
+            if host not in _warm and _opener is None:
+                _web_get(host + "/", dict(headers, Accept="text/html"))
+                _warm.add(host)
+                _sleep(EXCHANGE_PAUSE)
+            text = _web_get("%s/api/%s?%s" % (host, path, _qs(params)), headers)
+            return json.loads(text)
+        except urllib.error.HTTPError as e:
+            last = "HTTP %d" % e.code
+            _warm.discard(host)
+        except (urllib.error.URLError, OSError) as e:
+            last = "could not connect: %s" % (getattr(e, "reason", e),)
+        except ValueError:
+            last = "an answer that is not JSON (NSE may be refusing scripts)"
+    raise MarketError("NSE did not answer /api/%s (%s). NSE often refuses scripts: try again in a few "
+                      "minutes, or read the page in a browser" % (path, last))
+
+
+def nse_archive_get(url):
+    """A file from nsearchives.nseindia.com (XBRL, attachments)."""
+    if not url.startswith(NSE_ARCHIVES + "/"):
+        raise MarketError("not an NSE archive link: %s" % url)
+    try:
+        return _web_get(url, {"User-Agent": BROWSER_UA, "Accept": "*/*", "Referer": NSE_HOSTS[0] + "/"})
+    except (urllib.error.URLError, OSError) as e:
+        raise MarketError("could not read %s (%s)" % (url, getattr(e, "reason", e)))
+
+
+def bse_get(path, params=None):
+    """JSON from BSE's website API (api.bseindia.com/BseIndiaAPI/api/<path>)."""
+    headers = {"User-Agent": BROWSER_UA, "Accept": "application/json, text/plain, */*",
+               "Origin": BSE_SITE.rstrip("/"), "Referer": BSE_SITE}
+    try:
+        return json.loads(_web_get("%s/%s?%s" % (BSE_API, path, _qs(params)), headers))
+    except urllib.error.HTTPError as e:
+        raise MarketError("BSE answered HTTP %d for %s" % (e.code, path))
+    except (urllib.error.URLError, OSError) as e:
+        raise MarketError("BSE did not answer (%s)" % (getattr(e, "reason", e),))
+    except ValueError:
+        raise MarketError("BSE sent something that is not JSON for %s" % path)
+
+
+def parse_nse_time(text):
+    """NSE / BSE time strings (IST) -> naive UTC. '18-Oct-2023 22:11:42', '18-Oct-2023',
+    '2023-10-18 22:11:42', '2023-10-18T22:11:42.027', '18102023221142'. None if unreadable."""
+    t = str(text or "").strip()
+    if not t or t == "-":
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%d-%b-%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d", "%d%m%Y%H%M%S", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return ist_to_utc(datetime.datetime.strptime(t.split(".")[0].title() if "%b" in fmt else
+                                                         t.split(".")[0], fmt))
+        except ValueError:
+            continue
+    return None
+
+
+def ist_date(text):
+    utc = parse_nse_time(text)
+    return to_ist(utc).date() if utc else None
+
+
+def bare(ysym):
+    """RELIANCE.NS -> RELIANCE, 500325.BO -> 500325."""
+    return ysym.rsplit(".", 1)[0] if ysym.endswith((".NS", ".BO")) else ysym
+
+
+def company_names(path=None):
+    """{YSYM: name} from trader-india/universe.txt (india-scanner universe), if it is there."""
+    path = path or os.path.join(DATA_DIR, "universe.txt")
+    out = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                sym, _, name = line.strip().partition("|")
+                if sym and name:
+                    out[sym.upper()] = name.strip()
+    return out

@@ -16,12 +16,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import synth  # noqa: E402
 
 TOOLS = {"scan": "india-scanner", "entry": "india-entry", "exit": "india-exit", "replay": "india-replay",
-         "risk": "india-risk", "alerts": "india-alerts"}
+         "risk": "india-risk", "alerts": "india-alerts", "news": "india-news", "analyst": "india-analyst"}
 
 
 def load(name):
     folder = os.path.join(ROOT, TOOLS[name])
-    spec = importlib.util.spec_from_file_location("tool_" + name, os.path.join(folder, name + ".py"))
+    script = {"analyst": "facts"}.get(name, name)
+    spec = importlib.util.spec_from_file_location("tool_" + name, os.path.join(folder, script + ".py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

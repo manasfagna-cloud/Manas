@@ -48,7 +48,9 @@ class Repo(unittest.TestCase):
 
     def test_only_known_hosts(self):
         allowed = {"query1.finance.yahoo.com", "query2.finance.yahoo.com", "archives.nseindia.com",
-                   "nsearchives.nseindia.com", "www.niftyindices.com", "niftyindices.com", "www.nseindia.com"}
+                   "nsearchives.nseindia.com", "www.niftyindices.com", "niftyindices.com", "www.nseindia.com",
+                   "www.nseindia.in", "api.bseindia.com", "www.bseindia.com", "feeds.finance.yahoo.com",
+                   "news.google.com"}
         for path in files(".py"):
             with open(path, encoding="utf-8") as fh:
                 for host in re.findall(r"https?://([a-z0-9.\-]+)", fh.read()):

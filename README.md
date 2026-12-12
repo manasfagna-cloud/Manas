@@ -1,6 +1,7 @@
 # The Day Trader skill, for Indian stocks
 
-Six Claude skills for intraday trading on NSE and BSE. They scan charts, time
+Eight Claude skills for intraday trading on NSE and BSE. They scan charts, follow
+the news and exchange filings, read quarterly results, time
 the entry and the exit, replay a trade 10,000 times before you risk a rupee,
 size it and check it against your limits with Indian charges included, and
 ring price alerts. Everything is in IST, uses the NSE holiday calendar, and
@@ -20,9 +21,11 @@ R-based exits, and the 10,000-session time machine. What changed for India:
 - **Symbols and data:** NSE/BSE symbols, NSE tick sizes, and NSE universe files.
 - **Costs:** Indian statutory charges.
 
-The broker, news, earnings-analyst and Pelosi skills, and the US-only parts
-(SEC EDGAR, Nasdaq symbol lists, NYSE early closes, daylight saving), are left
-out.
+The news monitor and the earnings analyst read NSE and BSE filings in place
+of the SEC's 8-Ks and XBRL facts.
+
+The broker and Pelosi skills, and the US-only parts (SEC EDGAR, Nasdaq symbol
+lists, NYSE early closes, daylight saving), are left out.
 
 ## Install
 
@@ -43,15 +46,17 @@ cp -r day-trader-skill-india/india-* ~/.claude/skills/
 The tools need Python 3.8 or newer and only the standard library. There is
 nothing to pip install, no signup and no API key.
 
-## The six
+## The eight
 
 | command | job | what it does |
 | --- | --- | --- |
 | `/india-scanner` | Chart Scanner | Builds the Nifty 50/100/200/500, Midcap 150 or Smallcap 250 universe (or every EQ-series stock). Scans daily closes for 20-day breakouts, bull flags, MA20 reclaims and RSI oversold bounces. Scans the morning for opening-range breakouts. |
+| `/india-news` | News Monitor | Tracks NSE/BSE filings, upcoming results dates and ex-dates, and Yahoo and Google News India headlines for every stock you watch. Shows only what is new, flags what a trader must read, and gives each stock's move. |
 | `/india-entry` | Entry Timer | Watches an opening-range breakout, or a close above a level, bar by bar. Says the bar close to get in: never on a wick, and not before 09:30 or after 15:00 IST. |
 | `/india-exit` | Exit Planner | Sets the stop and the R target before entry, on NSE's tick grid, with a 15:10 flat-by time ahead of the broker's 15:15 to 15:25 square-off. |
 | `/india-replay` | Replay | Runs 10,000 simulated rest-of-sessions from the stock's own last 60 days, plus the same rule on every past session. Shows the charges in R, then gives a verdict. |
 | `/india-risk` | Risk Manager | Sizes in whole shares so the loss at the stop, charges included, fits your rupee limit. Gives PASS or BLOCK against daily loss, trades a day, the IST entry window, holidays, tick grid, cash, position cap, and no shorts or leverage. Keeps a journal of the trades you took. |
+| `/india-analyst` | Earnings Analyst | Reads the quarterly results each company filed with NSE (XBRL, consolidated by default): revenue, EBITDA margin, profit and EPS against a year earlier, the last four quarters, one-offs, and the next results date. |
 | `/india-alerts` | Price Alerts | Turns the plan into stop, target and flat-by alerts. Adds levels, percent moves, the 09:15 opening bell and the NSE clock. Each alert rings once. Saves quotes for sizing. |
 
 ## How to use it
@@ -61,6 +66,8 @@ reads what the last one wrote:
 
 ```
 /india-scanner orb            -> trader-india/watchlist.json
+/india-news                   -> filings, results dates, ex-dates, headlines for the watchlist
+/india-analyst RELIANCE       -> what the last results said, and when the next ones are
 /india-entry RELIANCE         -> trader-india/entry.json     (triggered at the 09:40 bar's close, 9:45 AM)
 /india-exit                   -> trader-india/plan.json      (stop, target, flat by 15:10)
 /india-replay                 -> trader-india/replay.json    (odds, history, charges in R)
@@ -100,9 +107,12 @@ indices all work.
   share of the risk, and `/india-risk` refuses trades where it eats the
   reward. Your contract note is the real figure.
 - **Data.** Prices come from Yahoo Finance's free, unofficial, delayed chart
-  endpoints. Universe files come from NSE's index CSVs. Either can change or
-  refuse scripts. If NSE refuses, download the CSV in a browser and pass
-  `--offline FILE`. Your broker's price is the one that fills.
+  endpoints. Universe files come from NSE's index CSVs. Filings and results
+  come from NSE's and BSE's website JSON (NSE moved to www.nseindia.in in
+  November 2026; the tools try it first, then .com). Headlines come from
+  Yahoo and Google News RSS. All of these are unofficial and can change or
+  refuse scripts; the tools say so when they do. Your broker's price is the
+  one that fills.
 
 ## Tests
 
