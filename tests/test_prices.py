@@ -1,8 +1,10 @@
-"""The online price path: Moneycontrol's chart feed for bars, Tickertape's quote as the backup.
-No network: a fake opener answers in the shapes those sites use (synthetic numbers)."""
+"""The online price path: TradingView's chart socket and Moneycontrol's chart feed for bars,
+Google Finance (then the bars, then Tickertape) for quotes. No network: fakes answer in the
+shapes those sites use, with synthetic numbers."""
 
 import datetime
 import json
+import socket
 import urllib.parse
 
 import synth
@@ -18,11 +20,60 @@ def udf(rows):
             "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
 
 
+def tv_down():
+    raise im.MarketError("TradingView refused the connection (HTTP/1.1 403 Forbidden)")
+
+
+class FakeTV:
+    """TradingView's chart socket: answers resolve_symbol + create_series with a heartbeat, the
+    bars in two timescale_update packets (batched into one message) and series_completed."""
+    opened = 0
+
+    def __init__(self, charts, max_bars=5000):
+        FakeTV.opened += 1
+        self.charts, self.max_bars = charts, max_bars
+        self.sent, self.queue, self.syms = [], [], {}
+
+    def send(self, text):
+        for pkt in im.tv_packets(text):
+            self.sent.append(pkt)
+            if pkt.startswith("~h~"):
+                continue
+            msg = json.loads(pkt)
+            m, p = msg["m"], msg["p"]
+            if m == "resolve_symbol":
+                self.syms[p[1]] = json.loads(p[2][1:])["symbol"]
+            elif m == "create_series":
+                cs, ser, sym_id, res, count = p[0], p[1], p[3], p[4], p[5]
+                rows = self.charts.get(self.syms[sym_id])
+                if rows is None:
+                    self.queue.append(im.tv_wrap(json.dumps({"m": "symbol_error", "p": [cs, sym_id, "invalid symbol"]})))
+                    continue
+                rows = rows[-min(count, self.max_bars):]
+                half = len(rows) // 2
+                pk = [im.tv_wrap("~h~7")]
+                for part in (rows[:half], rows[half:]):
+                    pk.append(im.tv_wrap(json.dumps({"m": "timescale_update", "p": [cs, {ser: {"s": [
+                        {"i": i, "v": list(r)} for i, r in enumerate(part)]}}]})))
+                pk.append(im.tv_wrap(json.dumps({"m": "series_completed", "p": [cs, ser, "streaming"]})))
+                self.queue.append("".join(pk))
+                self.res = res
+
+    def recv(self):
+        if not self.queue:
+            raise im.MarketError("TradingView closed the connection")
+        return self.queue.pop(0)
+
+    def close(self):
+        pass
+
+
 class FakeSites:
-    def __init__(self, charts=None, mc_down=False, tt_quote=None):
+    def __init__(self, charts=None, mc_down=False, tt_quote=None, google=None):
         self.charts = charts or {}       # Moneycontrol symbol -> rows
         self.mc_down = mc_down
         self.tt_quote = tt_quote
+        self.google = google or {}       # Google Finance symbol -> page
         self.urls = []
 
     def __call__(self, url):
@@ -43,6 +94,11 @@ class FakeSites:
             return json.dumps({"success": True, "data": {"stocks": [{"sid": "DEMO", "ticker": q["text"]}]}})
         if u.netloc == "quotes-api.tickertape.in":
             return json.dumps({"success": True, "data": [self.tt_quote]})
+        if u.netloc == "www.google.com":
+            page = self.google.get(urllib.parse.unquote(u.path.rsplit("/", 1)[-1]))
+            if page is None:
+                raise im.MarketError("Google Finance answered HTTP 404")
+            return page
         raise AssertionError("unexpected host " + u.netloc)
 
 
@@ -50,6 +106,7 @@ class Prices(ToolCase):
     def setUp(self):
         super().setUp()
         im._sleep = lambda s: None
+        im._tv_connect = tv_down
         im._mc_tickers.clear()
         im._tt_sids.clear()
         self.rows = synth.demo_history(upto_slot=20)
@@ -142,6 +199,7 @@ class AlertQuotes(ToolCase):
     def setUp(self):
         super().setUp()
         im._sleep = self.mod._sleep = lambda s: None
+        im._tv_connect = tv_down
         im._mc_tickers.clear()
         im._tt_sids.clear()
 
@@ -177,6 +235,7 @@ class ScannerOnline(ToolCase):
     def setUp(self):
         super().setUp()
         im._sleep = lambda s: None
+        im._tv_connect = tv_down
         im._mc_tickers.clear()
 
     def tearDown(self):
@@ -198,6 +257,165 @@ class ScannerOnline(ToolCase):
         self.assertIn("resolution=D", f.urls[-1])
         self.assertEqual(self.get("w.json")["source"], "moneycontrol")
         self.assertIn("20-day closing-high breakout", out)
+
+
+
+GOOGLE_PAGE = """<html><body><div class="zzDege">Demo Ltd</div>
+<div jscontroller="NdbN0c" data-mid="/g/x" data-last-price="1270.5" data-last-normal-market-timestamp="1796962560"
+ data-currency-code="INR"><div class="YMlKec fxKbKc">&#8377;1,270.50</div></div>
+<div class="gyFHrc"><span class="w7GHbc"><div class="mfs7Fc">Previous close</div></span>
+<span><div class="P6K39c">&#8377;1,265.00</div></span></div>
+<div class="gyFHrc"><div class="mfs7Fc">Day range</div><div class="P6K39c">&#8377;1,250.00 - &#8377;1,272.00</div></div>
+<div class="YMlKec">&#8377;99.00</div></body></html>"""
+
+
+class TradingViewBars(ToolCase):
+    def setUp(self):
+        super().setUp()
+        im._sleep = lambda s: None
+        im._mc_tickers.clear()
+        self.rows = synth.demo_history(upto_slot=20)
+        self.conns = []
+
+        def connect():
+            c = FakeTV({"NSE:DEMO": self.rows, "NSE:M_M": self.rows, "NSE:NIFTY": self.rows})
+            self.conns.append(c)
+            return c
+        im._tv_connect = connect
+
+    def tearDown(self):
+        im._opener = None
+        super().tearDown()
+
+    def test_today_from_tradingview(self):
+        doc = im.price_chart("DEMO.NS", "1d", "5m", im.parse_now("2026-12-11 11:00"))
+        meta = doc["chart"]["result"][0]["meta"]
+        self.assertEqual(meta["source"], "tradingview")
+        bars = im.bars_of(im.parse_chart(doc, "DEMO.NS"))
+        self.assertEqual(len(bars), 21)
+        yesterday = [r for r in self.rows if im.ist_of_ts(r[0]).date() == datetime.date(2026, 12, 10)]
+        self.assertEqual(meta["previousClose"], yesterday[-1][4])
+        sent = [json.loads(p) for p in self.conns[0].sent if not p.startswith("~h~")]
+        self.assertEqual([m["m"] for m in sent[:2]], ["set_auth_token", "chart_create_session"])
+        self.assertEqual(sent[0]["p"], ["unauthorized_user_token"])
+        series = [m for m in sent if m["m"] == "create_series"][0]
+        self.assertEqual(series["p"][4:6], ["5", 150])
+        self.assertIn("~h~7", self.conns[0].sent)          # heartbeat answered
+
+    def test_symbols_and_indices(self):
+        self.assertEqual(im.tv_symbol("M&M.NS"), "NSE:M_M")
+        self.assertEqual(im.tv_symbol("BAJAJ-AUTO.NS"), "NSE:BAJAJ_AUTO")
+        self.assertEqual(im.tv_symbol("RELIANCE.BO"), "BSE:RELIANCE")
+        self.assertEqual(im.tv_symbol("^NSEI"), "NSE:NIFTY")
+        self.assertIsNone(im.tv_symbol("500325.BO"))
+        self.assertEqual(im.price_chart("^NSEI", "5d", "5m")["chart"]["result"][0]["meta"]["source"], "tradingview")
+
+    def test_unknown_on_tradingview_falls_back_to_moneycontrol(self):
+        im._opener = FakeSites(charts={"NOPE": self.rows})
+        doc = im.price_chart("NOPE.NS", "5d", "5m", im.parse_now(NOW))
+        self.assertEqual(doc["chart"]["result"][0]["meta"]["source"], "moneycontrol")
+
+    def test_both_down_says_why(self):
+        im._tv_connect = tv_down
+        im._opener = FakeSites(mc_down=True)
+        with self.assertRaisesRegex(im.MarketError, "TradingView refused.*Moneycontrol did not answer"):
+            im.price_chart("DEMO.NS", "1d", "5m")
+
+    def test_many_symbols_share_one_connection(self):
+        im._opener = FakeSites(charts={"NOPE": self.rows})
+        data, failed = im.price_charts(["DEMO.NS", "M&M.NS", "NOPE.NS", "DEMO.NS"], "5d", "5m", pause=0)
+        self.assertEqual(set(data), {"DEMO.NS", "M&M.NS", "NOPE.NS"})
+        self.assertEqual(failed, {})
+        self.assertEqual(data["NOPE.NS"]["meta"]["source"], "moneycontrol")
+        self.assertEqual(len(self.conns), 1)   # one socket for all of them, past an unknown symbol
+
+    def test_tradingview_bar_cap(self):
+        im._tv_connect = lambda: FakeTV({"NSE:DEMO": self.rows})
+        doc = im.price_chart("DEMO.NS", "60d", "5m", im.parse_now("2026-12-11 11:00"))
+        self.assertGreater(len(doc["chart"]["result"][0]["timestamp"]), 75 * 30)
+
+
+class WebSocketFrames(ToolCase):
+    def test_handshake_ping_fragments_and_masking(self):
+        a, b = socket.socketpair()
+        try:
+            b.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+            b.sendall(im.WebSocket.frame(b"hi", opcode=9, mask=False))                 # ping
+            b.sendall(bytes([0x01, 3]) + b"~m~")                                       # first fragment
+            b.sendall(bytes([0x80, 6]) + b"2~m~ok")                                    # last fragment
+            big = "x" * 70000
+            b.sendall(im.WebSocket.frame(big, mask=False))
+            ws = im.WebSocket("data.tradingview.com", im.TV_PATH, im.TV_ORIGIN, sock=a)
+            self.assertEqual(ws.recv(), "~m~2~m~ok")
+            self.assertEqual(ws.recv(), big)
+            ws.send("~m~2~m~{}")
+            b.settimeout(2)
+            got = b""
+            while got.count(b"\r\n\r\n") < 1:
+                got += b.recv(4096)
+            req, rest = got.split(b"\r\n\r\n", 1)
+            self.assertIn(b"Upgrade: websocket", req)
+            self.assertIn(b"Origin: https://www.tradingview.com", req)
+            while len(rest) < 6 + 2 + 4 + 9:
+                rest += b.recv(4096)
+            self.assertEqual(rest[0], 0x8A)                 # pong, final
+            self.assertTrue(rest[1] & 0x80)                 # masked, as a client must
+            n = rest[1] & 0x7F
+            key, body = rest[2:6], rest[6:6 + n]
+            self.assertEqual(bytes(x ^ key[i % 4] for i, x in enumerate(body)), b"hi")
+        finally:
+            a.close()
+            b.close()
+
+    def test_packets(self):
+        self.assertEqual(im.tv_packets("~m~3~m~abc~m~4~m~~h~1"), ["abc", "~h~1"])
+        self.assertEqual(im.tv_wrap("abc"), "~m~3~m~abc")
+
+
+class GoogleQuotes(ToolCase):
+    tool = "alerts"
+
+    def setUp(self):
+        super().setUp()
+        im._sleep = self.mod._sleep = lambda s: None
+        im._tv_connect = tv_down
+        im._tt_sids.clear()
+
+    def tearDown(self):
+        im._opener = None
+        super().tearDown()
+
+    def test_parse_page(self):
+        q = im.parse_google_quote(GOOGLE_PAGE, "DEMO.NS")
+        self.assertEqual(q, {"price": 1270.5, "prev_close": 1265.0, "time": "2026-12-11T04:16:00Z",
+                             "currency": "INR", "source": "google"})
+        with self.assertRaisesRegex(im.MarketError, "no price"):
+            im.parse_google_quote("<html>nothing</html>", "DEMO.NS")
+        with self.assertRaisesRegex(im.MarketError, "not rupees"):
+            im.parse_google_quote(GOOGLE_PAGE.replace("INR", "USD"), "DEMO.NS")
+
+    def test_symbols(self):
+        self.assertEqual(im.gf_symbol("M&M.NS"), "M&M:NSE")
+        self.assertEqual(im.gf_symbol("500325.BO"), "500325:BOM")
+        self.assertEqual(im.gf_symbol("^NSEI"), "NIFTY_50:INDEXNSE")
+
+    def test_alert_quote_from_google(self):
+        f = FakeSites(google={"DEMO:NSE": GOOGLE_PAGE})
+        im._opener = f
+        code, out = self.run_tool("quote", "DEMO", "--write", "p.json", "--now", NOW)
+        self.assertEqual(code, 0, out)
+        self.assertIn("/finance/quote/DEMO:NSE?hl=en", f.urls[0])
+        doc = self.get("p.json")
+        self.assertEqual(doc["prices"]["DEMO.NS"], 1270.5)
+        self.assertEqual(doc["detail"]["DEMO.NS"]["source"], "google")
+        self.assertIn("vs prev close 1,265.00", out)
+
+    def test_everything_down_lists_each_reason(self):
+        im._opener = FakeSites(mc_down=True, tt_quote={"sid": "DEMO"})
+        code, out = self.run_tool("quote", "DEMO", "--now", NOW)
+        self.assertEqual(code, 1)
+        for word in ("Google Finance", "TradingView", "Moneycontrol", "Tickertape"):
+            self.assertIn(word, out)
 
 
 if __name__ == "__main__":

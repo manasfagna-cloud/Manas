@@ -5,8 +5,8 @@ description: >-
   target alert and a flat-by alert (15:10 IST) in one go, plus above / below
   levels, percent moves from the previous close, any IST time, and the 09:15
   opening bell, each ringing once. Knows NSE hours and the 2026 holidays, and
-  fetches free quotes from Moneycontrol (Tickertape as the backup) for .NS /
-  .BO stocks and the ^NSEI / ^BSESN / ^NSEBANK indices into trader-india/prices.json for /india-risk. Use when the user says
+  fetches free quotes from Google Finance (TradingView, Moneycontrol and
+  Tickertape as backups) for .NS / .BO stocks and the ^NSEI / ^BSESN / ^NSEBANK indices into trader-india/prices.json for /india-risk. Use when the user says
   "alert me when", "watch my stop", "is the market open", "when does NSE open",
   "get me a price for RELIANCE", or after /india-exit writes a plan.
 argument-hint: "[symbol] [price]"

@@ -47,7 +47,7 @@ class Repo(unittest.TestCase):
             self.assertIsNone(ORDER_WORDS.search(text), "%s mentions %s" % (path, ORDER_WORDS.search(text)))
 
     def test_only_known_hosts(self):
-        allowed = {"priceapi.moneycontrol.com", "www.moneycontrol.com", "api.tickertape.in", "quotes-api.tickertape.in", "www.tickertape.in", "archives.nseindia.com",
+        allowed = {"data.tradingview.com", "www.tradingview.com", "www.google.com", "priceapi.moneycontrol.com", "www.moneycontrol.com", "api.tickertape.in", "quotes-api.tickertape.in", "www.tickertape.in", "archives.nseindia.com",
                    "nsearchives.nseindia.com", "www.niftyindices.com", "niftyindices.com", "www.nseindia.com",
                    "www.nseindia.in", "api.bseindia.com", "www.bseindia.com", "feeds.finance.yahoo.com",
                    "news.google.com"}

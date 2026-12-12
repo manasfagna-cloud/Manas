@@ -39,6 +39,7 @@ class ToolCase(unittest.TestCase):
         self.mod = load(self.tool) if self.tool else None
         self.im = synth.im
         self.im._opener = _blocked
+        self.im._tv_connect = _blocked
         self.dir = tempfile.mkdtemp(prefix="dts-india-")
         self.old = os.getcwd()
         os.chdir(self.dir)

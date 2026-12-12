@@ -13,8 +13,8 @@
 universe  NSE's index constituent files (archives.nseindia.com/content/indices/, niftyindices.com
           as a fallback), or with --all NSE's full equity list (EQUITY_L.csv) kept to the EQ
           series. BE / BZ (trade-for-trade) and SME series are out: no intraday trading there.
-daily     Daily bars from Moneycontrol's chart feed (one request a symbol, 3 months of 1-day
-          bars; about 3 minutes for the Nifty 500). Liquidity: last price >= --min-price (Rs 20) and the last session's traded
+daily     Daily bars, 3 months of them, from TradingView's chart feed (one connection, one
+          symbol after another), or Moneycontrol's for a symbol TradingView will not give. Liquidity: last price >= --min-price (Rs 20) and the last session's traded
           value (price x volume) >= --min-value (Rs 5 crore). Setups, on closes only:
             breakout_20d     the last close is above every close of the 20 before it
             bull_flag        up more than 10 % over the 10 sessions before the last 5, then
@@ -24,8 +24,8 @@ daily     Daily bars from Moneycontrol's chart feed (one request a symbol, 3 mon
             oversold_bounce  RSI 14 was under 30 yesterday and today closed up
           Today's daily bar is left out until the 15:30 close.
 orb       Opening-range breakouts on 5-minute bars. The range is the first --or-minutes (15:
-          the 09:15, 09:20 and 09:25 bars). Stage 1: Moneycontrol's 5-minute bars for every
-          symbol (one request each); a symbol goes on only if a completed bar after the range
+          the 09:15, 09:20 and 09:25 bars). Stage 1: 5-minute bars for every symbol (TradingView,
+          Moneycontrol as the backup); a symbol goes on only if a completed bar after the range
           closed at or above the range's highest close (necessary for a breakout). Stage 2: the
           same bars with real highs and lows: range high = the highest high of the range bars, a hit = the first completed
           bar to CLOSE above it, at that bar's close time. At most --max-confirm (150) charts in
@@ -33,8 +33,9 @@ orb       Opening-range breakouts on 5-minute bars. The range is the first --or-
           only when every 5-minute bar from 09:15 to the cutoff is there (a missing bar is a
           halt, a circuit freeze or a thin stock).
 
-Times are IST. --now pins the clock ("2026-12-11 10:00" IST; ...Z for UTC). Moneycontrol's chart
-feed is free, unofficial and undocumented: it can lag, refuse scripts or change. A scan is a list of charts that match a rule, not a list of
+Times are IST. --now pins the clock ("2026-12-11 10:00" IST; ...Z for UTC). TradingView's and
+Moneycontrol's chart feeds are free, unofficial and undocumented: they can lag, refuse scripts or
+change. A scan is a list of charts that match a rule, not a list of
 stocks to buy. Exit code 0 when the scan found something, 1 when it did not or could not run.
 """
 
@@ -354,7 +355,7 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_value=
 # ---------------------------------------------------------------- data
 
 def fetch_bars(symbols, rng, interval, pause, a=None):
-    """Moneycontrol bars for every symbol, one request each, `pause` seconds apart."""
+    """Bars for every symbol: TradingView over one connection, Moneycontrol for any it will not give."""
     return im.price_charts(symbols, rng, interval, pause, (lambda msg: progress(a, msg)) if a is not None else None)
 
 
@@ -469,14 +470,15 @@ def cmd_daily(a):
         offline_syms = sorted(set(data) | set(failed))
     symbols = read_symbols(a, offline_syms)
     if not a.offline:
-        progress(a, "Fetching daily bars for %s symbols from Moneycontrol (one request each)..."
+        progress(a, "Fetching daily bars for %s symbols (TradingView, then Moneycontrol)..."
                  % n(len(symbols)))
         data, failed = fetch_bars(symbols, "3mo", "1d", a.pause, a)
+    src = "+".join(sorted({(d.get("meta") or {}).get("source") or "offline" for d in data.values()})) or "none"
     hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_value)
     nfailed = len(symbols) - counts["fetched"]
     doc = {"created_by": "india-scanner", "created_at": im.iso(now), "mode": "daily",
            "as_of": ("%s close" % last_date.isoformat()) if last_date else None, "universe": len(symbols),
-           "scanned": counts["scanned"], "failed": nfailed, "source": "offline" if a.offline else "moneycontrol",
+           "scanned": counts["scanned"], "failed": nfailed, "source": "offline" if a.offline else src,
            "filters": {"min_price": a.min_price, "min_value_inr": a.min_value}, "note": NOTE, "hits": hits}
     if not a.no_write:
         im.write_json(a.out, doc)
@@ -486,7 +488,7 @@ def cmd_daily(a):
     local = im.to_ist(now)
     print("Daily scan, %s IST, closes through %s (%s, daily closes only)." % (
         local.strftime("%a %Y-%m-%d %H:%M"), last_date.isoformat() if last_date else "nothing",
-        "offline file" if a.offline else "Moneycontrol"))
+        "offline file" if a.offline else im.source_label(src.split("+"))))
     print("Fetched %s of %s charts%s. %s passed the liquidity filter (%s+ and %s+ traded)%s; %s scanned." % (
         n(counts["fetched"]), n(len(symbols)), (" (%s failed or had no data)" % n(nfailed)) if nfailed else "",
         n(counts["fetched"] - counts["illiquid"]), im.inr(a.min_price, 0), crore(a.min_value),
@@ -544,12 +546,13 @@ def cmd_orb(a):
         if (today - day).days > 6:
             raise ScanError("the live ORB scan covers the last week: replay %s with --offline" % day.isoformat())
         rng = "1d" if day == today else "5d"
-        progress(a, "Stage 1: 5-minute bars for %s symbols from Moneycontrol (one request each)..."
+        progress(a, "Stage 1: 5-minute bars for %s symbols (TradingView, then Moneycontrol)..."
                  % n(len(symbols)))
         data, failed = fetch_bars(symbols, rng, "5m", a.pause, a)
 
         def confirm(sym):
-            return data[sym]  # Moneycontrol's bars already carry real highs and lows
+            return data[sym]  # the bars already carry real highs and lows
+    src = "+".join(sorted({(d.get("meta") or {}).get("source") or "offline" for d in (data or {}).values()})) or "none"
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_value,
                                      confirm, a.max_confirm)
     failed = dict(failed or {}, **failed2)
@@ -557,7 +560,7 @@ def cmd_orb(a):
     doc = {"created_by": "india-scanner", "created_at": im.iso(now), "mode": "orb",
            "as_of": "%s %s IST" % (day.isoformat(), im.hm(cutoff)), "universe": len(symbols),
            "scanned": counts["scanned"], "failed": nfailed, "unconfirmed": counts["unconfirmed"],
-           "source": "offline" if a.offline else "moneycontrol", "or_minutes": a.or_minutes, "interval": "5m",
+           "source": "offline" if a.offline else src, "or_minutes": a.or_minutes, "interval": "5m",
            "filters": {"min_price": a.min_price, "min_value_inr": a.min_value}, "note": NOTE, "hits": hits}
     if not a.no_write:
         im.write_json(a.out, doc)
@@ -566,7 +569,7 @@ def cmd_orb(a):
         return 0 if hits else 1
     print("Opening-range breakout scan, %s %s IST: %d-minute range (9:15 to %s), 5-minute bars, %s."
           % (im.day_label(day), im.ampm(cutoff), a.or_minutes, im.ampm(slot_time(day, a.or_minutes // 5)),
-             "offline files" if a.offline else "Moneycontrol"))
+             "offline files" if a.offline else im.source_label(src.split("+"))))
     print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows." % (
         n(counts["fetched"]), n(len(symbols)), (" (%s failed or had no data)" % n(nfailed)) if nfailed else "",
         n(counts["scanned"]), (" (%s under the price / traded-value floor)" % n(counts["illiquid"]))

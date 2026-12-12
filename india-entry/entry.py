@@ -26,7 +26,8 @@ expired (no trigger by no_entries_after, default 15:00 IST, well before brokers'
 square-off around 15:15 to 15:25); no-data (market shut today, or no bars came back).
 
 trader-india/config.json (optional): "no_entries_before" (09:30) and "no_entries_after" (15:00).
-Data: Moneycontrol's free chart feed for .NS / .BO symbols, unofficial and can lag.
+Data: TradingView's chart feed (Moneycontrol's if it fails) for .NS / .BO symbols, free,
+unofficial and can lag.
 Exit codes: check 0 = triggered, else 1. watch 0 on a trigger, else 1. watchlist 0 if any triggered.
 """
 
@@ -78,7 +79,7 @@ def get_chart(ysym, interval, day=None, offline=None, today=None):
     if gran and gran != interval:
         raise EntryError("%s has %s bars, not %s: use --interval %s" % (ysym, gran, interval, gran))
     m = ser["meta"]
-    return {"symbol": ysym, "bars": im.bars_of(ser), "prev_close": m.get("previousClose") or m.get("chartPreviousClose"),
+    return {"symbol": ysym, "source": m.get("source") or ("offline" if offline else None), "bars": im.bars_of(ser), "prev_close": m.get("previousClose") or m.get("chartPreviousClose"),
             "data_time": m.get("regularMarketTime")}
 
 
@@ -101,7 +102,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     n_or = or_minutes * 60 // step
     local = im.to_ist(now_utc)
     day = local.date()
-    res = {"symbol": chart["symbol"], "setup": setup, "side": "buy", "date": day.isoformat(), "interval": interval,
+    res = {"symbol": chart["symbol"], "source": chart.get("source"), "setup": setup, "side": "buy", "date": day.isoformat(), "interval": interval,
            "or_minutes": or_minutes, "now": local.strftime("%Y-%m-%d %H:%M:%S"), "status": "waiting", "phase": "",
            "reason": "", "opening_range": None, "level": None, "trigger": None, "last": None, "forming": None,
            "min_volume_x": min_volume_x, "prev_close": chart.get("prev_close"),
@@ -226,7 +227,7 @@ def entry_doc(res, now_utc):
             "bar_start": t.get("bar_start"), "bar_index": t.get("bar_index"), "price": t.get("price"),
             "level": res.get("level"), "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "moneycontrol", "checked_at": im.iso(now_utc), "reason": res.get("reason")}
+            "source": res.get("source") or "offline", "checked_at": im.iso(now_utc), "reason": res.get("reason")}
 
 
 LABEL = {"triggered": "TRIGGERED", "waiting": "WAITING", "expired": "EXPIRED", "no-data": "NO DATA"}
@@ -238,9 +239,9 @@ def describe(res):
     when = datetime.datetime.strptime(res["now"], "%Y-%m-%d %H:%M:%S")
     setup = ("opening-range breakout (%d-minute range)" % res["or_minutes"]) if res["setup"] == "orb" else (
         "close above %s" % im.inr(res["level"]) if res["level"] is not None else "close above a level")
-    head = "%s  %s %s IST  %s on %s bars (Moneycontrol, free, can lag)" % (
+    head = "%s  %s %s IST  %s on %s bars (%s, free, can lag)" % (
         im.display(res["symbol"]), when.strftime("%a %Y-%m-%d"), when.strftime("%H:%M"), setup,
-        "5-minute" if res["interval"] == "5m" else "1-minute")
+        "5-minute" if res["interval"] == "5m" else "1-minute", im.source_label([res.get("source")]))
     out = [head]
     orr = res.get("opening_range")
     if orr:
@@ -510,7 +511,7 @@ def cmd_watchlist(a):
                 ("%+.2f%%" % last["vs_level_pct"]) if last.get("vs_level_pct") is not None else "-"))
         nt = sum(1 for _, r, _ in rows if r and r["status"] == "triggered")
         print("%d of %d triggered. Pick one, then: entry.py check <TICKER> --write, and /india-exit." % (nt, len(rows)))
-        print("Free Moneycontrol bars, unofficial and can lag. Nothing was placed.")
+        print("Free, unofficial bars that can lag. Nothing was placed.")
     return 0 if any(r and r["status"] == "triggered" for _, r, _ in rows) else 1
 
 
@@ -527,7 +528,7 @@ def main(argv=None):
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"])
         p.add_argument("--exchange", default="NSE", choices=["NSE", "BSE"], help="for bare tickers (NSE)")
         p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 09:50"')
-        p.add_argument("--offline", metavar="PATH", help="saved chart JSON (or Moneycontrol's raw answer), or a folder of them")
+        p.add_argument("--offline", metavar="PATH", help="saved chart JSON (or a raw {s, t, o, h, l, c, v} answer), or a folder of them")
         p.add_argument("--config", default=D_CONFIG)
         p.add_argument("--holidays", default=im.HOLIDAYS_FILE)
 

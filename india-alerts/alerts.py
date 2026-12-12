@@ -19,9 +19,10 @@ An alert is information, never an order: nothing here talks to a broker.
 --now "2026-12-11 09:46" pins the clock (IST); --offline DIR reads saved chart JSON
 (<SYMBOL>.json, e.g. RELIANCE.NS.json) instead of the network.
 
-Quotes come from Moneycontrol's chart feed (1-minute bars: price, previous close, today's open)
-for .NS / .BO symbols and the ^NSEI / ^BSESN / ^NSEBANK indices, with Tickertape's quote as the
-backup when Moneycontrol fails. Both are free, unofficial and can lag. Good enough to ring an alert or check a size; your broker's price is the one that
+Quotes come from Google Finance's quote page for .NS / .BO symbols and the ^NSEI / ^BSESN /
+^NSEBANK indices; if it fails, from TradingView's (or Moneycontrol's) 1-minute bars, then
+Tickertape. All are free, unofficial and can lag.
+Good enough to ring an alert or check a size; your broker's price is the one that
 fills. Exit codes: check 0 = rang, 1 = nothing rang; clock 0 = open, 1 = closed.
 """
 
@@ -108,8 +109,8 @@ def quote_of(doc, ysym):
 
 
 def get_quotes(symbols, offline=None, pause=PAUSE):
-    """{YSYM: quote} and [errors]. Moneycontrol's 1-minute bars first (price, previous close and
-    today's open); Tickertape's quote if Moneycontrol fails. One request per symbol, paced."""
+    """{YSYM: quote} and [errors]. Google Finance's quote first; then TradingView or Moneycontrol
+    1-minute bars (which also give today's open); then Tickertape. One request per symbol, paced."""
     quotes, errors = {}, []
     for i, ysym in enumerate(symbols):
         try:
@@ -118,14 +119,10 @@ def get_quotes(symbols, offline=None, pause=PAUSE):
             else:
                 if i and pause:
                     _sleep(pause)
-                try:
-                    doc = im.price_chart(ysym, "1d", "1m")
-                except im.MarketError as e:
-                    try:
-                        quotes[ysym] = dict(im.tickertape_quote(ysym), open=None, currency="INR")
-                        continue
-                    except im.MarketError as e2:
-                        raise im.MarketError("%s; %s" % (e, e2))
+                q, doc = im.latest_quote(ysym)
+                if q:
+                    quotes[ysym] = dict(q, open=None)
+                    continue
             quotes[ysym] = quote_of(doc, ysym)
         except (AlertError, im.MarketError) as e:
             errors.append("%s: %s" % (im.display(ysym), e))

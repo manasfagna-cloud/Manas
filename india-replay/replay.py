@@ -12,7 +12,7 @@ the session from your entry, plus the same rule on every past session in the dat
     python3 replay.py chart --from                 # ASCII fan chart of the saved run
 
 How it works:
-  1. Fetch 60 days of 5-minute bars (Moneycontrol's chart feed, one request). Keep only FULL
+  1. Fetch 60 days of 5-minute bars (TradingView, Moneycontrol if it fails). Keep only FULL
      sessions before the plan's date: all 75 bars, 09:15 to 15:30 IST. Short days (a halt, a
      missing bar, a special session) and the plan's own day are left out.
   2. The pool: for every bar slot 1..74, each past session's bar as ratios to the previous bar's
@@ -398,7 +398,7 @@ def verdict_notes(mc, cost_r=None):
     return notes
 
 
-def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="moneycontrol", cfg=None):
+def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source=None, cfg=None):
     if not 1 <= replays <= 1000000:
         raise TMError("--replays must be between 1 and 1,000,000")
     if not 0 <= window <= 10:
@@ -455,7 +455,8 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     cost_r = round(ch["total"] / qty / plan["risk_per_share"], 3)
     costs = {"on_notional_inr": notional, "total_inr": ch["total"], "statutory_inr": round(stat, 2),
              "pct_of_turnover": round(100 * ch["total"] / (2 * notional), 4), "cost_R": cost_r}
-    return {"created_by": "india-replay", "created_at": im.iso(now_utc), "source": source,
+    return {"created_by": "india-replay", "created_at": im.iso(now_utc),
+            "source": source or ser["meta"].get("source") or "offline",
             "data": {"symbol": sym, "interval": "5m", "range": "60d",
                      "last_bar": "%s %s IST" % (bars[-1]["date"], bars[-1]["start"]), "dropped": dropped,
                      "short_sessions_left_out": short},
@@ -568,7 +569,7 @@ def compute(a):
     plan = load_plan(a, now)
     cfg = im.read_json(a.config, "config", required=False, default={}) or {}
     text = fetch_text(plan["symbol"], a.offline)
-    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, "offline" if a.offline else "moneycontrol", cfg)
+    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, "offline" if a.offline else None, cfg)
 
 
 def cmd_run(a):

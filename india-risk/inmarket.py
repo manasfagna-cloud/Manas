@@ -19,10 +19,11 @@
                      duty 0.003% on the buy side, GST 18% on brokerage + exchange + SEBI fee,
                      and brokerage (default: the lower of Rs 20 and 0.03% an executed order).
                      All of them can be overridden in trader-india/config.json "charges".
-    Prices           Moneycontrol's chart feed (priceapi.moneycontrol.com/techCharts, the one
-                     behind its own charts) for 1-, 5-, 15-minute and daily bars, and
-                     Tickertape's quotes (quotes-api.tickertape.in) as a backup for the latest
-                     price. Both are free, unofficial and undocumented: they can lag, refuse
+    Prices           Bars (1-, 5-, 15-minute and daily): TradingView's chart socket
+                     (data.tradingview.com, not logged in), then Moneycontrol's chart feed
+                     (priceapi.moneycontrol.com/techCharts) if TradingView fails. The latest
+                     price: Google Finance's quote page, then TradingView, Moneycontrol and
+                     Tickertape. All are free, unofficial and undocumented: they can lag, refuse
                      scripts or change without notice. Never an order feed. Exchange filings (news,
                      results) come from NSE's website JSON (www.nseindia.in, NSE's domain since
                      November 2026, with www.nseindia.com as a fallback) and BSE's
@@ -33,11 +34,17 @@ This file is copied into every skill folder (tools/sync_common.py); edit common/
 """
 
 import datetime
+import base64
 import gzip
+import html
 import http.cookiejar
 import json
 import os
+import random
 import re
+import socket
+import ssl
+import string
 import time
 import urllib.error
 import urllib.parse
@@ -658,7 +665,7 @@ def udf_to_chart(doc, ysym, interval, rng="5d", as_of=None):
                      prev_close=prev, as_of=as_of)
 
 
-def price_chart(ysym, rng, interval, now_utc=None):
+def mc_chart(ysym, rng, interval, now_utc=None):
     """Bars for one symbol from Moneycontrol's chart feed (the one behind its own charts), as a
     chart document. rng is how far back: 1d (today's session), 5d, 1mo, 60d, 3mo, 6mo, 1y."""
     if interval not in RESOLUTION:
@@ -675,19 +682,395 @@ def price_chart(ysym, rng, interval, now_utc=None):
     return udf_to_chart(_site_json(url, MC_SITE, "Moneycontrol"), ysym, interval, rng, as_of=now)
 
 
-def price_charts(symbols, rng, interval, pause=PRICE_PAUSE, progress=None):
-    """{SYM: series} and {SYM: error} for many symbols, one Moneycontrol request each."""
-    data, failed = {}, {}
-    for i, s in enumerate(symbols):
-        if i and pause:
-            _sleep(pause)
+# ---------------------------------------------------------------- TradingView, Google Finance
+
+TV_HOST = "data.tradingview.com"
+TV_PATH = "/socket.io/websocket?from=chart%2F&type=chart"
+TV_ORIGIN = "https://www.tradingview.com"
+TV_TIMEOUT = 20
+TV_MAX_BARS = 5000
+TV_RES = {"1m": "1", "5m": "5", "15m": "15", "1d": "1D"}
+TV_INDEX = {"^NSEI": "NSE:NIFTY", "^BSESN": "BSE:SENSEX", "^NSEBANK": "NSE:BANKNIFTY", "^CNXIT": "NSE:CNXIT",
+            "^CNXAUTO": "NSE:CNXAUTO", "^CNXPHARMA": "NSE:CNXPHARMA", "^CNXFMCG": "NSE:CNXFMCG",
+            "^CNXMETAL": "NSE:CNXMETAL", "^INDIAVIX": "NSE:INDIAVIX"}
+GF_QUOTE = "https://www.google.com/finance/quote/"
+GF_INDEX = {"^NSEI": "NIFTY_50:INDEXNSE", "^BSESN": "SENSEX:INDEXBOM", "^NSEBANK": "NIFTY_BANK:INDEXNSE",
+            "^CNXIT": "NIFTY_IT:INDEXNSE", "^INDIAVIX": "INDIA_VIX:INDEXNSE"}
+_tv_connect = None            # tests swap in a fake connection factory
+
+
+def tv_symbol(ysym):
+    """RELIANCE.NS -> NSE:RELIANCE, M&M.NS -> NSE:M_M, BAJAJ-AUTO.NS -> NSE:BAJAJ_AUTO, ^NSEI -> NSE:NIFTY.
+    A 6-digit BSE code has no TradingView name: None."""
+    s = str(ysym).upper()
+    if s.startswith("^"):
+        return TV_INDEX.get(s)
+    base = bare(s)
+    if BSE_CODE.match(base):
+        return None
+    return "%s:%s" % (exchange_of(s), base.replace("&", "_").replace("-", "_"))
+
+
+def _proxy_for(host):
+    for k in ("HTTPS_PROXY", "https_proxy"):
+        url = os.environ.get(k)
+        if url:
+            break
+    else:
+        return None
+    for k in ("NO_PROXY", "no_proxy"):
+        for item in (os.environ.get(k) or "").split(","):
+            item = item.strip().lstrip(".").lower()
+            if item and (item == "*" or host == item or host.endswith("." + item)):
+                return None
+    u = urllib.parse.urlparse(url if "://" in url else "http://" + url)
+    return u.hostname, u.port or 8080, u
+
+
+class WebSocket:
+    """A small text-only WebSocket client (RFC 6455) over TLS, through an HTTPS proxy if one is
+    set. Enough for TradingView's chart socket; the standard library has no client of its own."""
+
+    def __init__(self, host, path, origin, timeout=TV_TIMEOUT, sock=None):
+        self.sock = sock or self._open(host, timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nOrigin: %s\r\nUser-Agent: %s\r\n\r\n"
+               % (path, host, key, origin, BROWSER_UA))
+        self.sock.sendall(req.encode())
+        head = self._read_head()
+        if not head.startswith(("HTTP/1.1 101", "HTTP/1.0 101")):
+            raise MarketError("TradingView refused the connection (%s)" % head.split("\r\n", 1)[0][:60])
+
+    @staticmethod
+    def _open(host, timeout):
+        prox = _proxy_for(host)
+        if prox:
+            raw = socket.create_connection(prox[:2], timeout=timeout)
+            auth = ""
+            if prox[2].username:
+                tok = base64.b64encode(("%s:%s" % (urllib.parse.unquote(prox[2].username),
+                                                   urllib.parse.unquote(prox[2].password or ""))).encode()).decode()
+                auth = "Proxy-Authorization: Basic %s\r\n" % tok
+            raw.sendall(("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n%s\r\n" % (host, host, auth)).encode())
+            got = b""
+            while b"\r\n\r\n" not in got:
+                chunk = raw.recv(4096)
+                if not chunk:
+                    break
+                got += chunk
+            if not got.split(b"\r\n", 1)[0].split(b" ")[1:2] == [b"200"]:
+                raw.close()
+                raise MarketError("the network proxy refused %s (%s)" % (host, got.split(b"\r\n", 1)[0][:60].decode("latin-1")))
+        else:
+            raw = socket.create_connection((host, 443), timeout=timeout)
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(raw, server_hostname=host)
+
+    def _read_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise MarketError("TradingView closed the connection")
+            buf += chunk
+        return buf
+
+    def _read_head(self):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                break
+            buf += chunk
+        return buf.decode("latin-1")
+
+    @staticmethod
+    def frame(payload, opcode=1, mask=True):
+        data = payload.encode("utf-8") if isinstance(payload, str) else payload
+        n = len(data)
+        head = bytes([0x80 | opcode])
+        mbit = 0x80 if mask else 0
+        if n < 126:
+            head += bytes([mbit | n])
+        elif n < 65536:
+            head += bytes([mbit | 126]) + n.to_bytes(2, "big")
+        else:
+            head += bytes([mbit | 127]) + n.to_bytes(8, "big")
+        if not mask:
+            return head + data
+        key = os.urandom(4)
+        return head + key + bytes(b ^ key[i % 4] for i, b in enumerate(data))
+
+    def send(self, text):
+        self.sock.sendall(self.frame(text))
+
+    def recv(self):
+        """The next text message (pings answered, fragments joined)."""
+        parts = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            op, n = b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = int.from_bytes(self._read_exact(2), "big")
+            elif n == 127:
+                n = int.from_bytes(self._read_exact(8), "big")
+            key = self._read_exact(4) if b2 & 0x80 else None
+            data = self._read_exact(n) if n else b""
+            if key:
+                data = bytes(b ^ key[i % 4] for i, b in enumerate(data))
+            if op == 9:
+                self.sock.sendall(self.frame(data, opcode=10))
+                continue
+            if op == 8:
+                raise MarketError("TradingView closed the connection")
+            if op in (0, 1, 2):
+                parts.append(data)
+                if b1 & 0x80:
+                    return b"".join(parts).decode("utf-8", "replace")
+
+    def close(self):
         try:
-            data[s] = parse_chart(price_chart(s, rng, interval), s)
+            self.sock.sendall(self.frame(b"", opcode=8))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def tv_packets(text):
+    """Split TradingView's "~m~<len>~m~<payload>" stream into payloads."""
+    out, i = [], 0
+    while text.startswith("~m~", i):
+        j = text.index("~m~", i + 3)
+        n = int(text[i + 3:j])
+        out.append(text[j + 3:j + 3 + n])
+        i = j + 3 + n
+    return out
+
+
+def tv_wrap(payload):
+    return "~m~%d~m~%s" % (len(payload), payload)
+
+
+class TradingView:
+    """One connection to TradingView's chart socket (the one its own charts use, not logged in),
+    serving bars for many symbols in turn. Unofficial: TradingView can limit or change it."""
+
+    def __init__(self):
+        self.conn = (_tv_connect or (lambda: WebSocket(TV_HOST, TV_PATH, TV_ORIGIN)))()
+        self.cs = "cs_" + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
+        self.n = 0
+        self.call("set_auth_token", ["unauthorized_user_token"])
+        self.call("chart_create_session", [self.cs, ""])
+
+    def call(self, m, p):
+        self.conn.send(tv_wrap(json.dumps({"m": m, "p": p}, separators=(",", ":"))))
+
+    def bars(self, tsym, resolution, count):
+        """[(t, o, h, l, c, v)] for one TradingView symbol, oldest first."""
+        self.n += 1
+        sym_id, ser_id = "sym_%d" % self.n, "s%d" % self.n
+        self.call("resolve_symbol", [self.cs, sym_id, "=" + json.dumps({"symbol": tsym, "adjustment": "splits",
+                                                                         "session": "regular"})])
+        self.call("create_series", [self.cs, ser_id, ser_id, sym_id, resolution, int(count)])
+        rows = {}
+        deadline = time.time() + TV_TIMEOUT
+        while True:
+            if time.time() > deadline:
+                raise MarketError("TradingView sent no bars for %s in %d seconds" % (tsym, TV_TIMEOUT))
+            for pkt in tv_packets(self.conn.recv()):
+                if pkt.startswith("~h~"):
+                    self.conn.send(tv_wrap(pkt))
+                    continue
+                try:
+                    msg = json.loads(pkt)
+                except ValueError:
+                    continue
+                m, p = msg.get("m"), msg.get("p") or []
+                if m in ("symbol_error", "series_error") and len(p) > 1 and p[1] in (sym_id, ser_id):
+                    raise MarketError("TradingView has no %s: %s" % (tsym, p[2] if len(p) > 2 else m))
+                if m in ("critical_error", "protocol_error"):
+                    raise MarketError("TradingView: %s" % (p[-1] if p else m))
+                if m in ("timescale_update", "du") and len(p) > 1 and isinstance(p[1], dict):
+                    for item in ((p[1].get(ser_id) or {}).get("s") or []):
+                        v = item.get("v") or []
+                        if len(v) >= 5:
+                            rows[int(v[0])] = (int(v[0]), v[1], v[2], v[3], v[4], v[5] if len(v) > 5 else 0)
+                if m == "series_completed" and len(p) > 1 and p[1] == ser_id:
+                    self.call("remove_series", [self.cs, ser_id])
+                    return [rows[k] for k in sorted(rows)]
+
+    def close(self):
+        self.conn.close()
+
+
+def _rows_to_udf(rows):
+    return {"s": "ok" if rows else "no_data", "t": [r[0] for r in rows], "o": [r[1] for r in rows],
+            "h": [r[2] for r in rows], "l": [r[3] for r in rows], "c": [r[4] for r in rows],
+            "v": [r[5] for r in rows]}
+
+
+def tv_chart(ysym, rng, interval, now_utc=None, client=None):
+    """Bars for one symbol from TradingView, as a chart document (source "tradingview")."""
+    if interval not in TV_RES:
+        raise MarketError("bar size %s is not one of %s" % (interval, ", ".join(TV_RES)))
+    if rng not in SESSIONS:
+        raise MarketError("range %s is not one of %s" % (rng, ", ".join(SESSIONS)))
+    tsym = tv_symbol(ysym)
+    if not tsym:
+        raise MarketError("TradingView has no name for %s" % display(ysym))
+    now = ts_of(now_utc or utc_now())
+    count = min(TV_MAX_BARS, (SESSIONS[rng] + (1 if interval != "1d" else 2)) * BARS_A_DAY[interval])
+    own = client is None
+    tv = client or TradingView()
+    try:
+        rows = [r for r in tv.bars(tsym, TV_RES[interval], count) if r[0] < now]
+    finally:
+        if own:
+            tv.close()
+    doc = udf_to_chart(_rows_to_udf(rows), ysym, interval, rng, as_of=now)
+    doc["chart"]["result"][0]["meta"]["source"] = "tradingview"
+    return doc
+
+
+def price_chart(ysym, rng, interval, now_utc=None, client=None):
+    """Bars for one symbol: TradingView first, Moneycontrol's chart feed if TradingView fails.
+    rng is how far back: 1d (today's session), 5d, 1mo, 60d, 3mo, 6mo, 1y."""
+    if rng not in SESSIONS:
+        raise MarketError("range %s is not one of %s" % (rng, ", ".join(SESSIONS)))
+    errors = []
+    if tv_symbol(ysym):
+        try:
+            return tv_chart(ysym, rng, interval, now_utc, client)
+        except (MarketError, OSError, ValueError) as e:
+            errors.append(str(e) if isinstance(e, MarketError) else "TradingView: %s" % e)
+    try:
+        return mc_chart(ysym, rng, interval, now_utc)
+    except MarketError as e:
+        errors.append(str(e))
+    raise MarketError("; ".join(errors))
+
+
+def price_charts(symbols, rng, interval, pause=PRICE_PAUSE, progress=None):
+    """{SYM: series} and {SYM: error} for many symbols over one TradingView connection (a new one
+    if it drops, at most three times), each falling back to Moneycontrol on its own."""
+    data, failed = {}, {}
+    tv, drops = None, 0
+    for i, s in enumerate(symbols):
+        try:
+            if tv_symbol(s) and drops < 3:
+                try:
+                    if tv is None:
+                        tv = TradingView()
+                    data[s] = parse_chart(tv_chart(s, rng, interval, client=tv), s)
+                    continue
+                except (MarketError, OSError, ValueError) as e:
+                    if not str(e).startswith("TradingView has no "):     # the socket itself failed
+                        if tv is not None:
+                            try:
+                                tv.close()
+                            except Exception:
+                                pass
+                        tv = None
+                        drops += 1
+            if i and pause:
+                _sleep(pause)
+            data[s] = parse_chart(mc_chart(s, rng, interval), s)
         except MarketError as e:
             failed[s] = str(e)
-        if progress and len(symbols) > 50 and (i + 1) % 50 == 0:
-            progress("  %d of %d symbols" % (i + 1, len(symbols)))
+        finally:
+            if progress and len(symbols) > 50 and (i + 1) % 50 == 0:
+                progress("  %d of %d symbols" % (i + 1, len(symbols)))
+    if tv is not None:
+        tv.close()
     return data, failed
+
+
+SOURCE_NAMES = {"tradingview": "TradingView", "moneycontrol": "Moneycontrol", "google": "Google Finance",
+                "tickertape": "Tickertape"}
+
+
+def source_label(sources):
+    """{"tradingview", "moneycontrol"} -> "TradingView and Moneycontrol"; nothing -> "offline files"."""
+    names = [SOURCE_NAMES.get(s, s) for s in sorted({s for s in sources if s}, key=lambda x: (x != "tradingview", x))]
+    if not names:
+        return "offline files"
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def gf_symbol(ysym):
+    """RELIANCE.NS -> RELIANCE:NSE, 500325.BO -> 500325:BOM, ^NSEI -> NIFTY_50:INDEXNSE."""
+    s = str(ysym).upper()
+    if s.startswith("^"):
+        return GF_INDEX.get(s)
+    return "%s:%s" % (bare(s), "NSE" if exchange_of(s) == "NSE" else "BOM")
+
+
+def _gf_number(text):
+    t = html.unescape(str(text or "")).replace(",", "").replace("₹", "").replace("\u20b9", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", t)
+    return float(m.group(0)) if m else None
+
+
+def parse_google_quote(page, ysym=""):
+    """A Google Finance quote page -> {price, prev_close, time, currency, source}."""
+    m = re.search(r'class="YMlKec fxKbKc"[^>]*>([^<]+)<', page)
+    price = _gf_number(m.group(1)) if m else None
+    if price is None:
+        m = re.search(r'data-last-price="([\d.]+)"', page)
+        price = float(m.group(1)) if m else None
+    if price is None:
+        raise MarketError("Google Finance has no price for %s" % display(ysym))
+    prev = None
+    m = re.search(r'Previous close</div>(.{0,600}?)class="P6K39c"[^>]*>([^<]+)<', page, re.S)
+    if m:
+        prev = _gf_number(m.group(2))
+    cur = re.search(r'data-currency-code="([A-Z]{3})"', page)
+    if cur and cur.group(1) != "INR":
+        raise MarketError("Google Finance's page for %s is in %s, not rupees" % (display(ysym), cur.group(1)))
+    ts = re.search(r'data-last-normal-market-timestamp="(\d{9,11})"', page)
+    return {"price": round(price, 2), "prev_close": round(prev, 2) if prev is not None else None,
+            "time": iso(utc_of(int(ts.group(1)))) if ts else None, "currency": "INR", "source": "google"}
+
+
+def google_quote(ysym):
+    sym = gf_symbol(ysym)
+    if not sym:
+        raise MarketError("no Google Finance name for %s" % display(ysym))
+    headers = {"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml",
+               "Accept-Language": "en-IN,en;q=0.9", "Cookie": "CONSENT=YES+"}
+    url = GF_QUOTE + urllib.parse.quote(sym, safe=":_-") + "?hl=en"
+    try:
+        page = _web_get(url, headers)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise MarketError("Google Finance answered HTTP %d for %s" % (e.code, display(ysym)))
+    except (urllib.error.URLError, OSError) as e:
+        raise MarketError("Google Finance did not answer: %s" % (getattr(e, "reason", e),))
+    return parse_google_quote(page, ysym)
+
+
+
+def latest_quote(ysym, now_utc=None):
+    """The latest price: Google Finance, then TradingView or Moneycontrol 1-minute bars, then
+    Tickertape. -> ({price, prev_close, time, currency, source}, chart document or None)."""
+    errors = []
+    try:
+        return google_quote(ysym), None
+    except MarketError as e:
+        errors.append(str(e))
+    try:
+        return None, price_chart(ysym, "1d", "1m", now_utc)
+    except MarketError as e:
+        errors.append(str(e))
+    try:
+        return dict(tickertape_quote(ysym), currency="INR"), None
+    except MarketError as e:
+        errors.append(str(e))
+    raise MarketError("; ".join(errors))
 
 
 def tt_sid(ysym):
