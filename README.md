@@ -32,14 +32,14 @@ lists, NYSE early closes, daylight saving), are left out.
 In Claude Code, as a plugin:
 
 ```
-/plugin marketplace add <owner>/day-trader-skill-india
+/plugin marketplace add manasfagna-cloud/Manas
 /plugin install day-trader-skill-india@day-trader-skill-india
 ```
 
 Or copy the folders, so you get plain `/india-scanner` and the rest:
 
 ```bash
-git clone <this repo> day-trader-skill-india
+git clone https://github.com/manasfagna-cloud/Manas.git day-trader-skill-india
 cp -r day-trader-skill-india/india-* ~/.claude/skills/
 ```
 
