@@ -19,8 +19,11 @@
                      duty 0.003% on the buy side, GST 18% on brokerage + exchange + SEBI fee,
                      and brokerage (default: the lower of Rs 20 and 0.03% an executed order).
                      All of them can be overridden in trader-india/config.json "charges".
-    Data             Yahoo Finance's free chart JSON for .NS and .BO symbols: unofficial,
-                     delayed, can lag or change. Never an order feed. Exchange filings (news,
+    Prices           Moneycontrol's chart feed (priceapi.moneycontrol.com/techCharts, the one
+                     behind its own charts) for 1-, 5-, 15-minute and daily bars, and
+                     Tickertape's quotes (quotes-api.tickertape.in) as a backup for the latest
+                     price. Both are free, unofficial and undocumented: they can lag, refuse
+                     scripts or change without notice. Never an order feed. Exchange filings (news,
                      results) come from NSE's website JSON (www.nseindia.in, NSE's domain since
                      November 2026, with www.nseindia.com as a fallback) and BSE's
                      (api.bseindia.com): public, unofficial, undocumented, and they can refuse
@@ -302,7 +305,7 @@ BSE_CODE = re.compile(r"^\d{6}$")
 
 
 def normalize(sym, default="NSE"):
-    """Any way a user writes an Indian ticker -> the Yahoo symbol (RELIANCE.NS, 500325.BO)."""
+    """Any way a user writes an Indian ticker -> the pack's symbol (RELIANCE.NS, 500325.BO)."""
     s = str(sym or "").strip().upper().replace(" ", "")
     if not s:
         raise MarketError("no ticker given")
@@ -340,7 +343,7 @@ def display(ysym):
 
 
 def yq(ysym):
-    """URL-quote a Yahoo symbol (M&M.NS -> M%26M.NS)."""
+    """URL-quote a symbol (M&M.NS -> M%26M.NS)."""
     return urllib.parse.quote(str(ysym).upper(), safe=".^-")
 
 
@@ -514,12 +517,29 @@ def read_config(path, defaults):
     return cfg
 
 
-# ---------------------------------------------------------------- Yahoo
+# ---------------------------------------------------------------- prices: Moneycontrol, Tickertape
 
-YAHOO_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
 BACKOFF = 5.0
+PRICE_PAUSE = 0.4             # seconds between price requests to one site
 _sleep = time.sleep           # tests swap these
 _opener = None
+
+MC_CHARTS = "https://priceapi.moneycontrol.com/techCharts"
+MC_SITE = "https://www.moneycontrol.com/"
+TT_API = "https://api.tickertape.in"
+TT_QUOTES = "https://quotes-api.tickertape.in"
+TT_SITE = "https://www.tickertape.in/"
+# Moneycontrol's codes for the indices (its own pricefeed codes, "in;<code>").
+MC_INDEX = {"^NSEI": "in;NSX", "^BSESN": "in;SEN", "^NSEBANK": "in;nbx", "^CNXIT": "in;cnit",
+            "^CNXAUTO": "in;cnxa", "^CNXPHARMA": "in;cpr", "^CNXFMCG": "in;cfm", "^CNXMETAL": "in;CNXM",
+            "^INDIAVIX": "in;IDXN"}
+TT_INDEX = {"^NSEI": ".NSEI", "^BSESN": ".SENSEX", "^NSEBANK": ".NSEBANK"}
+RESOLUTION = {"1m": "1", "5m": "5", "15m": "15", "1d": "D"}
+STEP = {"1m": 60, "5m": 300, "15m": 900, "1d": 86400}
+BARS_A_DAY = {"1m": 375, "5m": 75, "15m": 25, "1d": 1}
+SESSIONS = {"1d": 1, "5d": 5, "1mo": 23, "60d": 60, "3mo": 66, "6mo": 130, "1y": 260, "2y": 520}
+_mc_tickers = {}              # BSE symbol -> Moneycontrol chart ticker
+_tt_sids = {}                 # symbol -> Tickertape sid
 
 
 def http_get(url, timeout=20, accept="*/*"):
@@ -530,65 +550,207 @@ def http_get(url, timeout=20, accept="*/*"):
         return r.read().decode("utf-8", "replace")
 
 
-def yahoo_get(path):
-    """GET a Yahoo path: query2 first, query1 on a 429 or 5xx, one more round after a pause
-    on a 429. Yahoo's own JSON error body (an unknown ticker) is returned for the caller."""
+def _site_json(url, site, name):
+    """JSON from Moneycontrol or Tickertape, sent as their own web pages send it. One retry after a
+    pause on a 429 or 5xx. Both are unofficial and undocumented: an error says so plainly."""
+    headers = {"User-Agent": BROWSER_UA, "Accept": "application/json, text/plain, */*",
+               "Accept-Language": "en-IN,en;q=0.9", "Referer": site, "Origin": site.rstrip("/")}
     last = "no answer"
     for attempt in (0, 1):
-        saw_429 = False
-        for host in YAHOO_HOSTS:
+        try:
+            text = _web_get(url, headers)
             try:
-                return http_get(host + path)
-            except urllib.error.HTTPError as e:
-                last = "HTTP %d" % e.code
-                body = ""
-                try:
-                    if 400 <= e.code < 500 and e.code != 429:
-                        body = e.read().decode("utf-8", "replace")
-                except Exception:
-                    body = ""
-                finally:
-                    e.close()
-                if e.code == 429:
-                    saw_429 = True
+                return json.loads(text)
+            except ValueError:
+                raise MarketError("%s sent a page, not data (it may be refusing scripts): try again later" % name)
+        except urllib.error.HTTPError as e:
+            last = "HTTP %d" % e.code
+            e.close()
+            if e.code == 429 or e.code >= 500:
+                if attempt == 0:
+                    _sleep(BACKOFF)
                     continue
-                if e.code >= 500:
-                    continue
-                if body.strip().startswith("{"):
-                    return body
-                raise MarketError("Yahoo answered %s for %s" % (last, path.split("?")[0]))
-            except (urllib.error.URLError, OSError) as e:
-                last = "could not connect: %s" % (getattr(e, "reason", e),)
-                continue
-        if attempt == 0 and saw_429:
-            _sleep(BACKOFF)
+            break
+        except (urllib.error.URLError, OSError) as e:
+            last = "could not connect: %s" % (getattr(e, "reason", e),)
+            break
+    raise MarketError("%s did not answer (%s) for %s" % (name, last, url.split("?")[0]))
+
+
+def mc_ticker(ysym):
+    """(kind, symbol) for Moneycontrol's chart feed: ("index", "in;NSX") or ("stock", "RELIANCE")."""
+    s = str(ysym).upper()
+    if s.startswith("^"):
+        if s not in MC_INDEX:
+            raise MarketError("no Moneycontrol code for %s: indices known are %s" % (s, ", ".join(sorted(MC_INDEX))))
+        return "index", MC_INDEX[s]
+    base = bare(s)
+    if exchange_of(s) == "NSE":
+        return "stock", base
+    if s not in _mc_tickers:
+        found = _site_json("%s/indianMarket/stock/search?%s" % (MC_CHARTS, _qs({"query": base, "limit": 10})),
+                           MC_SITE, "Moneycontrol")
+        rows = [r for r in (found if isinstance(found, list) else []) if isinstance(r, dict)]
+        bse = [r for r in rows if str(r.get("exchange") or "").upper() == "BSE"]
+        if not bse:
+            raise MarketError("Moneycontrol has no BSE chart for %s: try the NSE listing" % display(s))
+        _mc_tickers[s] = str(bse[0].get("ticker") or bse[0].get("symbol") or base).strip()
+    return "stock", _mc_tickers[s]
+
+
+def chart_doc(ysym, t, o, h, l, c, v, interval, source, prev_close=None, as_of=None):
+    """Bars -> the chart document every tool in the pack reads (and offline files hold)."""
+    last = t[-1] if t else None
+    rmt = None
+    if last is not None:
+        rmt = last + STEP.get(interval, 0) if interval != "1d" else last
+        if as_of is not None:
+            rmt = min(rmt, int(as_of))
+    meta = {"symbol": ysym, "currency": "INR", "dataGranularity": interval, "source": source,
+            "regularMarketPrice": c[-1] if c else None, "regularMarketTime": rmt, "previousClose": prev_close}
+    return {"chart": {"result": [{"meta": meta, "timestamp": list(t),
+                                  "indicators": {"quote": [{"open": list(o), "high": list(h), "low": list(l),
+                                                            "close": list(c), "volume": list(v)}]}}],
+                      "error": None}}
+
+
+def udf_to_chart(doc, ysym, interval, rng="5d", as_of=None):
+    """Moneycontrol's chart answer {s, t, o, h, l, c, v} -> a chart document. Daily bars are
+    stamped 09:15 IST of their IST date; a "1d" range keeps the latest session only and takes
+    the previous close from the session before it."""
+    if not isinstance(doc, dict) or "s" not in doc:
+        raise MarketError("Moneycontrol's answer for %s is not chart data" % display(ysym))
+    if doc.get("s") == "no_data":
+        raise MarketError("Moneycontrol has no %s bars for %s" % (interval, display(ysym)))
+    if doc.get("s") != "ok":
+        raise MarketError("Moneycontrol: %s for %s" % (doc.get("errmsg") or "error", display(ysym)))
+    t = doc.get("t") or []
+    n = len(t)
+
+    def col(k):
+        x = doc.get(k)
+        return list(x)[:n] + [None] * (n - len(x)) if isinstance(x, list) else [None] * n
+    rows = sorted(zip(t, col("o"), col("h"), col("l"), col("c"), col("v")), key=lambda r: r[0])
+    out, seen = [], set()
+    for r in rows:
+        if r[0] is None or r[4] is None:
             continue
-        break
-    raise MarketError("Yahoo did not answer (%s): wait a minute and try again" % last)
+        ts = int(r[0])
+        if interval == "1d":
+            d = ist_of_ts(ts).date()
+            ts = ts_of(ist_to_utc(datetime.datetime.combine(d, OPEN)))
+        if ts in seen:
+            continue
+        seen.add(ts)
+        out.append((ts,) + tuple(r[1:]))
+    prev = None
+    if out and interval != "1d":
+        last_day = ist_of_ts(out[-1][0]).date()
+        before = [r for r in out if ist_of_ts(r[0]).date() < last_day]
+        if before:
+            prev = before[-1][4]
+        if rng == "1d":
+            out = [r for r in out if ist_of_ts(r[0]).date() == last_day]
+    elif len(out) > 1:
+        prev = out[-2][4]
+    cols = list(zip(*out)) if out else [[]] * 6
+    return chart_doc(ysym, *[list(x) for x in cols], interval=interval, source="moneycontrol",
+                     prev_close=prev, as_of=as_of)
 
 
-def chart_path(ysym, rng, interval):
-    return "/v8/finance/chart/%s?range=%s&interval=%s" % (yq(ysym), rng, interval)
+def price_chart(ysym, rng, interval, now_utc=None):
+    """Bars for one symbol from Moneycontrol's chart feed (the one behind its own charts), as a
+    chart document. rng is how far back: 1d (today's session), 5d, 1mo, 60d, 3mo, 6mo, 1y."""
+    if interval not in RESOLUTION:
+        raise MarketError("bar size %s is not one of %s" % (interval, ", ".join(RESOLUTION)))
+    if rng not in SESSIONS:
+        raise MarketError("range %s is not one of %s" % (rng, ", ".join(SESSIONS)))
+    kind, sym = mc_ticker(ysym)
+    now = ts_of(now_utc or utc_now())
+    sessions = SESSIONS[rng] + (1 if interval != "1d" else 2)
+    path = "indianMarket/stock/history" if kind == "stock" else "history"
+    url = "%s/%s?%s" % (MC_CHARTS, path, _qs({"symbol": sym, "resolution": RESOLUTION[interval],
+                                               "countback": sessions * BARS_A_DAY[interval], "to": now,
+                                               "currencyCode": "INR"}))
+    return udf_to_chart(_site_json(url, MC_SITE, "Moneycontrol"), ysym, interval, rng, as_of=now)
 
 
-def spark_path(ysyms, rng, interval):
-    return "/v7/finance/spark?symbols=%s&range=%s&interval=%s" % (",".join(yq(s) for s in ysyms), rng, interval)
+def price_charts(symbols, rng, interval, pause=PRICE_PAUSE, progress=None):
+    """{SYM: series} and {SYM: error} for many symbols, one Moneycontrol request each."""
+    data, failed = {}, {}
+    for i, s in enumerate(symbols):
+        if i and pause:
+            _sleep(pause)
+        try:
+            data[s] = parse_chart(price_chart(s, rng, interval), s)
+        except MarketError as e:
+            failed[s] = str(e)
+        if progress and len(symbols) > 50 and (i + 1) % 50 == 0:
+            progress("  %d of %d symbols" % (i + 1, len(symbols)))
+    return data, failed
+
+
+def tt_sid(ysym):
+    """Tickertape's id for a stock (RELIANCE -> RELI), from its search."""
+    s = str(ysym).upper()
+    if s.startswith("^"):
+        if s not in TT_INDEX:
+            raise MarketError("no Tickertape id for %s" % s)
+        return TT_INDEX[s]
+    if s not in _tt_sids:
+        base = bare(s)
+        doc = _site_json("%s/search?%s" % (TT_API, _qs({"text": base, "types": "stock"})), TT_SITE, "Tickertape")
+        stocks = ((doc or {}).get("data") or {}).get("stocks") or [] if isinstance(doc, dict) else []
+        stocks = [x for x in stocks if isinstance(x, dict) and x.get("sid")]
+        exact = [x for x in stocks if str(x.get("ticker") or "").upper() == base]
+        if not (exact or (stocks and not BSE_CODE.match(base))):
+            raise MarketError("Tickertape found no stock %s" % display(s))
+        _tt_sids[s] = (exact or stocks)[0]["sid"]
+    return _tt_sids[s]
+
+
+def tickertape_quote(ysym):
+    """The latest price from Tickertape: {price, prev_close, time, source}. A backup for quotes:
+    Tickertape's charts have no open/high/low, so bars always come from Moneycontrol."""
+    sid = tt_sid(ysym)
+    doc = _site_json("%s/quotes?%s" % (TT_QUOTES, _qs({"sids": sid})), TT_SITE, "Tickertape")
+    rows = doc.get("data") if isinstance(doc, dict) else None
+    rows = rows if isinstance(rows, list) else ([rows] if isinstance(rows, dict) else [])
+    q = next((r for r in rows if isinstance(r, dict) and str(r.get("sid") or sid) == sid), None)
+    price = f_or_none((q or {}).get("price") if q else None)
+    if price is None:
+        price = f_or_none((q or {}).get("lp"))
+    if price is None:
+        raise MarketError("Tickertape has no price for %s" % display(ysym))
+    chg = f_or_none(q.get("change"))
+    prev = round(price - chg, 2) if chg is not None else f_or_none(q.get("close"))
+    when = q.get("date") or q.get("time")
+    return {"price": round(price, 2), "prev_close": prev, "time": when if isinstance(when, str) else None,
+            "source": "tickertape"}
+
+
+def f_or_none(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
 
 
 def chart_range(day, today, interval):
-    """The smallest Yahoo range that still holds `day`'s session."""
+    """The smallest range that still holds `day`'s session."""
     back = (today - day).days
     if back <= 0:
         return "1d"
     if back <= 6:
         return "5d"
     if interval == "1m":
-        raise MarketError("Yahoo keeps 1-minute bars for about a week: use 5-minute bars for %s" % day)
+        raise MarketError("1-minute bars go back about a week: use 5-minute bars for %s" % day)
     if back <= 28:
         return "1mo"
     if back <= 58:
         return "60d"
-    raise MarketError("Yahoo keeps 5-minute bars for about 60 days: %s is too far back" % day)
+    raise MarketError("5-minute bars go back about 60 days: %s is too far back" % day)
 
 
 def series(res):
@@ -605,16 +767,23 @@ def series(res):
 
 
 def parse_chart(text_or_doc, ysym=""):
-    """v8 chart JSON -> series. Raises MarketError on Yahoo's 'no data' answers."""
+    """A chart document (also a saved Yahoo v8 chart, or Moneycontrol's raw {s, t, o, ...} answer,
+    taken as 5-minute bars unless its gaps say daily) -> series."""
     try:
         doc = json.loads(text_or_doc) if isinstance(text_or_doc, str) else text_or_doc
+        if isinstance(doc, dict) and "s" in doc and "t" in doc and "chart" not in doc:
+            t = sorted(x for x in doc.get("t") or [] if x is not None)
+            gaps = [b - a for a, b in zip(t, t[1:])]
+            gap = min(gaps) if gaps else 300
+            iv = "1d" if gap >= 6 * 3600 else ("1m" if gap == 60 else ("15m" if gap == 900 else "5m"))
+            doc = udf_to_chart(doc, ysym, iv, "60d")
         chart = doc["chart"]
     except (ValueError, KeyError, TypeError):
-        raise MarketError("Yahoo returned something unexpected for %s" % ysym)
+        raise MarketError("the price data for %s is not a chart this tool knows" % ysym)
     res = chart.get("result")
     if not res:
         err = chart.get("error") or {}
-        raise MarketError("Yahoo has no data for %s: %s" % (ysym, err.get("description") or "unknown ticker"))
+        raise MarketError("no price data for %s: %s" % (ysym, err.get("description") or "unknown ticker"))
     return series(res[0])
 
 
@@ -623,7 +792,7 @@ def parse_spark(text_or_doc):
     doc = json.loads(text_or_doc) if isinstance(text_or_doc, str) else text_or_doc
     sp = doc.get("spark") if isinstance(doc, dict) else None
     if not isinstance(sp, dict):
-        raise MarketError("Yahoo's spark answer is not the shape this tool knows")
+        raise MarketError("this spark file is not the shape this tool knows")
     out = {}
     for item in sp.get("result") or []:
         resp = item.get("response") or []
@@ -634,7 +803,7 @@ def parse_spark(text_or_doc):
             out[sym] = series(resp[0])
     if sp.get("error") and not out:
         err = sp["error"]
-        raise MarketError("Yahoo spark: %s" % (err.get("description") or err.get("code") or err))
+        raise MarketError("spark file: %s" % (err.get("description") or err.get("code") or err))
     return out
 
 
@@ -653,7 +822,7 @@ def bars_of(ser):
 
 def session_slots(bars, day, step=BAR, cutoff=None):
     """{slot: bar} for one IST normal-market session: on the bar grid, between 09:15 and 15:30,
-    and (with cutoff, a naive IST datetime) complete by then. Yahoo's live tick is dropped."""
+    and (with cutoff, a naive IST datetime) complete by then. An off-grid live tick is dropped."""
     open_dt = datetime.datetime.combine(day, OPEN)
     close_dt = datetime.datetime.combine(day, CLOSE)
     out = {}

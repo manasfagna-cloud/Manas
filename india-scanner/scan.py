@@ -13,8 +13,8 @@
 universe  NSE's index constituent files (archives.nseindia.com/content/indices/, niftyindices.com
           as a fallback), or with --all NSE's full equity list (EQUITY_L.csv) kept to the EQ
           series. BE / BZ (trade-for-trade) and SME series are out: no intraday trading there.
-daily     Daily CLOSES from Yahoo's spark endpoint (20 symbols a request, 3 months of 1-day
-          bars). Liquidity: last price >= --min-price (Rs 20) and the last session's traded
+daily     Daily bars from Moneycontrol's chart feed (one request a symbol, 3 months of 1-day
+          bars; about 3 minutes for the Nifty 500). Liquidity: last price >= --min-price (Rs 20) and the last session's traded
           value (price x volume) >= --min-value (Rs 5 crore). Setups, on closes only:
             breakout_20d     the last close is above every close of the 20 before it
             bull_flag        up more than 10 % over the 10 sessions before the last 5, then
@@ -24,17 +24,17 @@ daily     Daily CLOSES from Yahoo's spark endpoint (20 symbols a request, 3 mont
             oversold_bounce  RSI 14 was under 30 yesterday and today closed up
           Today's daily bar is left out until the 15:30 close.
 orb       Opening-range breakouts on 5-minute bars. The range is the first --or-minutes (15:
-          the 09:15, 09:20 and 09:25 bars). Stage 1: spark closes for every symbol; a chart goes
-          on only if a completed bar after the range closed at or above the range's highest
-          close (necessary for a breakout). Stage 2: each candidate's v8 chart with real highs
-          and lows: range high = the highest high of the range bars, a hit = the first completed
+          the 09:15, 09:20 and 09:25 bars). Stage 1: Moneycontrol's 5-minute bars for every
+          symbol (one request each); a symbol goes on only if a completed bar after the range
+          closed at or above the range's highest close (necessary for a breakout). Stage 2: the
+          same bars with real highs and lows: range high = the highest high of the range bars, a hit = the first completed
           bar to CLOSE above it, at that bar's close time. At most --max-confirm (150) charts in
           stage 2, the most traded first; it says PARTIAL when it stops short. A chart is usable
           only when every 5-minute bar from 09:15 to the cutoff is there (a missing bar is a
           halt, a circuit freeze or a thin stock).
 
-Times are IST. --now pins the clock ("2026-12-11 10:00" IST; ...Z for UTC). Yahoo's endpoints
-are free, unofficial and can lag. A scan is a list of charts that match a rule, not a list of
+Times are IST. --now pins the clock ("2026-12-11 10:00" IST; ...Z for UTC). Moneycontrol's chart
+feed is free, unofficial and undocumented: it can lag, refuse scripts or change. A scan is a list of charts that match a rule, not a list of
 stocks to buy. Exit code 0 when the scan found something, 1 when it did not or could not run.
 """
 
@@ -52,8 +52,7 @@ import urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inmarket as im  # noqa: E402
 
-SPARK_MAX = 20
-PAUSE = 0.3
+PAUSE = 0.4
 SLEEP = time.sleep
 MAX_CONFIRM = 150
 MIN_DAILY_BARS = 30
@@ -97,7 +96,7 @@ def _rows(text):
 
 
 def build_universe(text):
-    """An NSE index constituent CSV or EQUITY_L.csv -> (kept [(YAHOO_SYM, name)], dropped {why: n})."""
+    """An NSE index constituent CSV or EQUITY_L.csv -> (kept [(SYMBOL.NS, name)], dropped {why: n})."""
     rows = _rows(text)
     if not rows or "SYMBOL" not in rows[0]:
         raise ScanError("not an NSE symbol list (no SYMBOL column)")
@@ -354,26 +353,9 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_value=
 
 # ---------------------------------------------------------------- data
 
-def fetch_spark(symbols, rng, interval, pause, a=None):
-    data, failed = {}, {}
-    batches = [symbols[i:i + SPARK_MAX] for i in range(0, len(symbols), SPARK_MAX)]
-    for k, batch in enumerate(batches):
-        if k and pause:
-            SLEEP(pause)
-        try:
-            got = im.parse_spark(im.yahoo_get(im.spark_path(batch, rng, interval)))
-        except (im.MarketError, ValueError) as e:
-            for s in batch:
-                failed[s] = str(e)
-            continue
-        for s in batch:
-            if s in got:
-                data[s] = got[s]
-            else:
-                failed[s] = "no data from Yahoo"
-        if a is not None and len(batches) > 25 and (k + 1) % 25 == 0:
-            progress(a, "  spark %d of %d requests" % (k + 1, len(batches)))
-    return data, failed
+def fetch_bars(symbols, rng, interval, pause, a=None):
+    """Moneycontrol bars for every symbol, one request each, `pause` seconds apart."""
+    return im.price_charts(symbols, rng, interval, pause, (lambda msg: progress(a, msg)) if a is not None else None)
 
 
 def load_offline(path):
@@ -487,14 +469,14 @@ def cmd_daily(a):
         offline_syms = sorted(set(data) | set(failed))
     symbols = read_symbols(a, offline_syms)
     if not a.offline:
-        progress(a, "Fetching daily closes for %s symbols (%d spark requests)..."
-                 % (n(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
-        data, failed = fetch_spark(symbols, "3mo", "1d", a.pause, a)
+        progress(a, "Fetching daily bars for %s symbols from Moneycontrol (one request each)..."
+                 % n(len(symbols)))
+        data, failed = fetch_bars(symbols, "3mo", "1d", a.pause, a)
     hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_value)
     nfailed = len(symbols) - counts["fetched"]
     doc = {"created_by": "india-scanner", "created_at": im.iso(now), "mode": "daily",
            "as_of": ("%s close" % last_date.isoformat()) if last_date else None, "universe": len(symbols),
-           "scanned": counts["scanned"], "failed": nfailed, "source": "offline" if a.offline else "yahoo",
+           "scanned": counts["scanned"], "failed": nfailed, "source": "offline" if a.offline else "moneycontrol",
            "filters": {"min_price": a.min_price, "min_value_inr": a.min_value}, "note": NOTE, "hits": hits}
     if not a.no_write:
         im.write_json(a.out, doc)
@@ -504,7 +486,7 @@ def cmd_daily(a):
     local = im.to_ist(now)
     print("Daily scan, %s IST, closes through %s (%s, daily closes only)." % (
         local.strftime("%a %Y-%m-%d %H:%M"), last_date.isoformat() if last_date else "nothing",
-        "offline file" if a.offline else "Yahoo spark"))
+        "offline file" if a.offline else "Moneycontrol"))
     print("Fetched %s of %s charts%s. %s passed the liquidity filter (%s+ and %s+ traded)%s; %s scanned." % (
         n(counts["fetched"]), n(len(symbols)), (" (%s failed or had no data)" % n(nfailed)) if nfailed else "",
         n(counts["fetched"] - counts["illiquid"]), im.inr(a.min_price, 0), crore(a.min_value),
@@ -560,16 +542,14 @@ def cmd_orb(a):
     if not a.offline:
         today = im.to_ist(im.utc_now()).date()
         if (today - day).days > 6:
-            raise ScanError("Yahoo's free 5-minute history is short: replay %s with --offline" % day.isoformat())
+            raise ScanError("the live ORB scan covers the last week: replay %s with --offline" % day.isoformat())
         rng = "1d" if day == today else "5d"
-        progress(a, "Stage 1: 5-minute closes for %s symbols (%d spark requests)..."
-                 % (n(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
-        data, failed = fetch_spark(symbols, rng, "5m", a.pause, a)
+        progress(a, "Stage 1: 5-minute bars for %s symbols from Moneycontrol (one request each)..."
+                 % n(len(symbols)))
+        data, failed = fetch_bars(symbols, rng, "5m", a.pause, a)
 
         def confirm(sym):
-            if a.pause:
-                SLEEP(a.pause)
-            return im.parse_chart(im.yahoo_get(im.chart_path(sym, rng, "5m")), sym)
+            return data[sym]  # Moneycontrol's bars already carry real highs and lows
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_value,
                                      confirm, a.max_confirm)
     failed = dict(failed or {}, **failed2)
@@ -577,7 +557,7 @@ def cmd_orb(a):
     doc = {"created_by": "india-scanner", "created_at": im.iso(now), "mode": "orb",
            "as_of": "%s %s IST" % (day.isoformat(), im.hm(cutoff)), "universe": len(symbols),
            "scanned": counts["scanned"], "failed": nfailed, "unconfirmed": counts["unconfirmed"],
-           "source": "offline" if a.offline else "yahoo", "or_minutes": a.or_minutes, "interval": "5m",
+           "source": "offline" if a.offline else "moneycontrol", "or_minutes": a.or_minutes, "interval": "5m",
            "filters": {"min_price": a.min_price, "min_value_inr": a.min_value}, "note": NOTE, "hits": hits}
     if not a.no_write:
         im.write_json(a.out, doc)
@@ -586,7 +566,7 @@ def cmd_orb(a):
         return 0 if hits else 1
     print("Opening-range breakout scan, %s %s IST: %d-minute range (9:15 to %s), 5-minute bars, %s."
           % (im.day_label(day), im.ampm(cutoff), a.or_minutes, im.ampm(slot_time(day, a.or_minutes // 5)),
-             "offline files" if a.offline else "Yahoo"))
+             "offline files" if a.offline else "Moneycontrol"))
     print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows." % (
         n(counts["fetched"]), n(len(symbols)), (" (%s failed or had no data)" % n(nfailed)) if nfailed else "",
         n(counts["scanned"]), (" (%s under the price / traded-value floor)" % n(counts["illiquid"]))

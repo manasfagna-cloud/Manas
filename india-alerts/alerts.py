@@ -16,11 +16,12 @@ An alert is information, never an order: nothing here talks to a broker.
     python3 alerts.py list
     python3 alerts.py reset reliance-ns-plan-stop
 
---now "2026-12-11 09:46" pins the clock (IST); --offline DIR reads saved Yahoo chart JSON
+--now "2026-12-11 09:46" pins the clock (IST); --offline DIR reads saved chart JSON
 (<SYMBOL>.json, e.g. RELIANCE.NS.json) instead of the network.
 
-Quotes are Yahoo's free, unofficial, delayed v8 chart JSON for .NS / .BO symbols and the ^NSEI /
-^BSESN indices. Good enough to ring an alert or check a size; your broker's price is the one that
+Quotes come from Moneycontrol's chart feed (1-minute bars: price, previous close, today's open)
+for .NS / .BO symbols and the ^NSEI / ^BSESN / ^NSEBANK indices, with Tickertape's quote as the
+backup when Moneycontrol fails. Both are free, unofficial and can lag. Good enough to ring an alert or check a size; your broker's price is the one that
 fills. Exit codes: check 0 = rang, 1 = nothing rang; clock 0 = open, 1 = closed.
 """
 
@@ -82,7 +83,7 @@ def quote_of(doc, ysym):
     ser = im.parse_chart(doc, ysym)
     meta = ser["meta"]
     if not im.chart_symbol_ok(meta, ysym):
-        raise AlertError("Yahoo answered for %s, not %s" % (meta.get("symbol"), ysym))
+        raise AlertError("the price data is for %s, not %s" % (meta.get("symbol"), ysym))
     bars = im.bars_of(ser)
     price = meta.get("regularMarketPrice")
     if price is None and bars:
@@ -103,11 +104,12 @@ def quote_of(doc, ysym):
     return {"price": round(float(price), 2), "prev_close": round(float(prev), 2) if prev else None,
             "open": day_open,
             "time": im.iso(im.utc_of(int(t))) if t else None, "currency": meta.get("currency"),
-            "source": "yahoo"}
+            "source": meta.get("source") or "offline"}
 
 
 def get_quotes(symbols, offline=None, pause=PAUSE):
-    """{YSYM: quote} and [errors]. One request per symbol, half a second apart."""
+    """{YSYM: quote} and [errors]. Moneycontrol's 1-minute bars first (price, previous close and
+    today's open); Tickertape's quote if Moneycontrol fails. One request per symbol, paced."""
     quotes, errors = {}, []
     for i, ysym in enumerate(symbols):
         try:
@@ -116,7 +118,14 @@ def get_quotes(symbols, offline=None, pause=PAUSE):
             else:
                 if i and pause:
                     _sleep(pause)
-                doc = im.yahoo_get(im.chart_path(ysym, "1d", "1m"))
+                try:
+                    doc = im.price_chart(ysym, "1d", "1m")
+                except im.MarketError as e:
+                    try:
+                        quotes[ysym] = dict(im.tickertape_quote(ysym), open=None, currency="INR")
+                        continue
+                    except im.MarketError as e2:
+                        raise im.MarketError("%s; %s" % (e, e2))
             quotes[ysym] = quote_of(doc, ysym)
         except (AlertError, im.MarketError) as e:
             errors.append("%s: %s" % (im.display(ysym), e))
@@ -130,9 +139,9 @@ def write_prices(path, quotes, now_utc):
     for s, q in quotes.items():
         prices[s] = q["price"]
         detail[s] = {"prev_close": q.get("prev_close"), "time": q.get("time"), "source": q["source"], "fetched": stamp}
-    doc = {"as_of": stamp, "source": "yahoo",
+    doc = {"as_of": stamp, "source": ",".join(sorted({q["source"] for q in quotes.values()})) or old.get("source"),
            "note": "Free, delayed, unofficial quotes for alerts and size checks. Your broker's price is the one "
-                   "that fills. detail.time is Yahoo's quote time; india-risk only uses a price under 15 minutes old.",
+                   "that fills. detail.time is the source's quote time; india-risk only uses a price under 15 minutes old.",
            "prices": prices, "detail": detail}
     im.write_json(path, doc)
     return doc

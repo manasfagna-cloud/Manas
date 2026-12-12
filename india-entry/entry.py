@@ -19,14 +19,14 @@ Setups:
          09:15 bar carries the pre-open auction's volume, so 1.0 is already strict).
 
 A trigger's time is the bar's CLOSE time (the 09:40 bar closes at 9:45 AM); its price is that
-close. Only bars on the interval grid count (Yahoo's live tick is dropped) and only once closed.
+close. Only bars on the interval grid count (a live off-grid tick is dropped) and only once closed.
 
 Statuses: triggered; waiting (not open yet, range forming, or no close above the level yet);
 expired (no trigger by no_entries_after, default 15:00 IST, well before brokers' intraday
-square-off around 15:15 to 15:25); no-data (market shut today, or Yahoo sent no bars).
+square-off around 15:15 to 15:25); no-data (market shut today, or no bars came back).
 
 trader-india/config.json (optional): "no_entries_before" (09:30) and "no_entries_after" (15:00).
-Data: Yahoo's free chart JSON for .NS / .BO symbols, unofficial and can lag.
+Data: Moneycontrol's free chart feed for .NS / .BO symbols, unofficial and can lag.
 Exit codes: check 0 = triggered, else 1. watch 0 on a trigger, else 1. watchlist 0 if any triggered.
 """
 
@@ -70,7 +70,7 @@ def get_chart(ysym, interval, day=None, offline=None, today=None):
         text = im.read_text(im.offline_chart_file(offline, ysym))
     else:
         today = today or im.to_ist(im.utc_now()).date()
-        text = im.yahoo_get(im.chart_path(ysym, im.chart_range(day or today, today, interval), interval))
+        text = im.price_chart(ysym, im.chart_range(day or today, today, interval), interval)
     ser = im.parse_chart(text, ysym)
     if not im.chart_symbol_ok(ser["meta"], ysym):
         raise EntryError("the chart holds %s, not %s" % (ser["meta"].get("symbol"), ysym))
@@ -133,8 +133,8 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             else:
                 pending = b
                 res["forming"] = {"bar_start": im.hm(b["ist"]), "closes": im.ampm(b["end"]), "price": r2(b["c"])}
-                res["lag_note"] = ("Yahoo's last trade is %s, before the %s bar's close: it counts once Yahoo "
-                                   "catches up (a minute at most)" % (im.ist_of_ts(dt).strftime("%H:%M:%S"),
+                res["lag_note"] = ("the data's last trade is %s, before the %s bar's close: it counts once the "
+                                   "feed catches up (a minute at most)" % (im.ist_of_ts(dt).strftime("%H:%M:%S"),
                                                                        im.hm(b["ist"])))
         elif b["ist"] <= local:
             res["forming"] = {"bar_start": im.hm(b["ist"]), "closes": im.ampm(b["end"]), "price": r2(b["c"])}
@@ -156,7 +156,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                        % (len(or_bars), n_or, im.ampm(or_end)))
             return res
         if not or_bars:
-            res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
+            res.update(status="no-data", phase="open", reason="no bars came back for the opening range")
             return res
         lvl = max(b["h"] for b in or_bars)
     else:
@@ -188,11 +188,11 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1))}
         res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
         if dt and dt < im.ts_of(im.ist_to_utc(trig["end"])):
-            res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick"
+            res["data_note"] = ("the data's last trade is %s, before this bar closed: its close can still move a tick"
                                 % im.ist_of_ts(dt).strftime("%H:%M:%S"))
         return res
     if not bars:
-        res.update(status="no-data", phase="open", reason="Yahoo sent no bars for %s yet" % day.isoformat())
+        res.update(status="no-data", phase="open", reason="no bars came back for %s yet" % day.isoformat())
         return res
     if local >= cutoff and not (pending and pending["end"] <= cutoff):
         res.update(status="expired", phase="after-close" if local >= close_dt else "after-cutoff",
@@ -226,7 +226,7 @@ def entry_doc(res, now_utc):
             "bar_start": t.get("bar_start"), "bar_index": t.get("bar_index"), "price": t.get("price"),
             "level": res.get("level"), "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": im.iso(now_utc), "reason": res.get("reason")}
+            "source": "moneycontrol", "checked_at": im.iso(now_utc), "reason": res.get("reason")}
 
 
 LABEL = {"triggered": "TRIGGERED", "waiting": "WAITING", "expired": "EXPIRED", "no-data": "NO DATA"}
@@ -238,7 +238,7 @@ def describe(res):
     when = datetime.datetime.strptime(res["now"], "%Y-%m-%d %H:%M:%S")
     setup = ("opening-range breakout (%d-minute range)" % res["or_minutes"]) if res["setup"] == "orb" else (
         "close above %s" % im.inr(res["level"]) if res["level"] is not None else "close above a level")
-    head = "%s  %s %s IST  %s on %s bars (Yahoo, free, can lag)" % (
+    head = "%s  %s %s IST  %s on %s bars (Moneycontrol, free, can lag)" % (
         im.display(res["symbol"]), when.strftime("%a %Y-%m-%d"), when.strftime("%H:%M"), setup,
         "5-minute" if res["interval"] == "5m" else "1-minute")
     out = [head]
@@ -510,7 +510,7 @@ def cmd_watchlist(a):
                 ("%+.2f%%" % last["vs_level_pct"]) if last.get("vs_level_pct") is not None else "-"))
         nt = sum(1 for _, r, _ in rows if r and r["status"] == "triggered")
         print("%d of %d triggered. Pick one, then: entry.py check <TICKER> --write, and /india-exit." % (nt, len(rows)))
-        print("Free Yahoo bars, unofficial and can lag. Nothing was placed.")
+        print("Free Moneycontrol bars, unofficial and can lag. Nothing was placed.")
     return 0 if any(r and r["status"] == "triggered" for _, r, _ in rows) else 1
 
 
@@ -527,7 +527,7 @@ def main(argv=None):
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"])
         p.add_argument("--exchange", default="NSE", choices=["NSE", "BSE"], help="for bare tickers (NSE)")
         p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 09:50"')
-        p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON or a folder of them")
+        p.add_argument("--offline", metavar="PATH", help="saved chart JSON (or Moneycontrol's raw answer), or a folder of them")
         p.add_argument("--config", default=D_CONFIG)
         p.add_argument("--holidays", default=im.HOLIDAYS_FILE)
 

@@ -5,8 +5,8 @@ description: >-
   Midcap 150, Smallcap 250 or every EQ-series stock), then scans daily closes
   for 20-day breakouts, bull flags, 20-day-average reclaims and RSI oversold
   bounces, or scans the morning for opening-range breakouts on 5-minute bars,
-  all in IST with the NSE holiday calendar. Free delayed Yahoo data for .NS and
-  .BO symbols. Use when the user says "scan the market", "what's breaking out on
+  all in IST with the NSE holiday calendar. Free price data from Moneycontrol's chart
+  feed for .NS and .BO symbols. Use when the user says "scan the market", "what's breaking out on
   NSE", "find setups in the Nifty 500", "ORB scan", "anything breaking its
   opening range", or wants a watchlist for /india-entry.
 argument-hint: "[daily|orb|universe] [--index nifty100]"
@@ -64,3 +64,13 @@ unknown. Add the list yourself:
 3. Say the data is free, delayed and unofficial. Say a scan is not advice.
    SEBI's study of FY23 found that about 7 in 10 individual intraday traders in
    the equity cash segment lost money.
+
+## Data and speed
+
+Bars come from Moneycontrol's chart feed (the one behind its own charts), one
+request a symbol, 0.4 seconds apart (`--pause`). A Nifty 500 scan takes about
+3 to 4 minutes; a Nifty 100 scan under a minute. For a quick ORB check in the
+morning, prefer `--index nifty100` or a short watchlist. Moneycontrol's feed is
+free, unofficial and undocumented: if it refuses or changes, the scan says so.
+Saved files for `--offline` can be chart JSON from earlier runs or Moneycontrol's
+raw `{"s": "ok", "t": [...], ...}` answer.

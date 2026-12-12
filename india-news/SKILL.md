@@ -40,7 +40,7 @@ Exit code 1 means nothing is new. `--all` re-shows items already seen, and
 | NSE corporate actions | ex-dates for dividends, splits, bonuses and rights |
 | BSE announcements | used for a 6-digit BSE scrip code |
 | Yahoo Finance RSS, Google News (India) | headlines |
-| Yahoo chart | the last price against the previous close |
+| Moneycontrol chart feed | the last price against the previous close |
 
 NSE's website moved to www.nseindia.in in November 2026; the tool tries that
 first, then www.nseindia.com. NSE refuses scripts at times. When it does, the

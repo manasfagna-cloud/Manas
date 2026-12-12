@@ -194,7 +194,7 @@ def session_bars(ysym, interval, day, upto_slot, offline, now_utc):
         text = im.read_text(im.offline_chart_file(offline, ysym))
     else:
         today = im.to_ist(im.utc_now()).date()
-        text = im.yahoo_get(im.chart_path(ysym, im.chart_range(day, today, interval), interval))
+        text = im.price_chart(ysym, im.chart_range(day, today, interval), interval)
     ser = im.parse_chart(text, ysym)
     if not im.chart_symbol_ok(ser["meta"], ysym):
         raise PlanError("the chart holds %s, not %s" % (ser["meta"].get("symbol"), ysym))
@@ -389,7 +389,7 @@ def main(argv=None):
     p.add_argument("--tick", help="the stock's tick size if NSE set another (0.05, 0.10 ...)")
     p.add_argument("--flat-by", help="HH:MM IST (default: config flat_by, 15:10)")
     p.add_argument("--config", default=D_CONFIG)
-    p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop")
+    p.add_argument("--offline", metavar="PATH", help="saved chart JSON for an atr stop")
     p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 09:45"')
     p.add_argument("--write", nargs="?", const=D_PLAN, metavar="PATH")
     p.add_argument("--json", action="store_true")

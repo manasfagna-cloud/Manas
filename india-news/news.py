@@ -24,7 +24,7 @@ Sources, one request each per stock, a pause between calls to the same site:
     bonuses, rights. On the ex-date the price opens lower by about the entitlement.
   - Headlines: Yahoo Finance's headline RSS for <SYM>.NS (region IN), and Google News' RSS
     search (news.google.com/rss/search, India edition) for the company's name.
-  - The move: Yahoo's chart endpoint, the last price against the previous close.
+  - The move: Moneycontrol's chart feed, the last price against the previous close.
 
 NSE's website refuses scripts at times; when it does the check says so and carries on with the
 rest. Times print in IST. State: trader-india/state/news.json remembers what was shown (30
@@ -158,8 +158,8 @@ class Source:
     def chart(self, ysym):
         if self.offline:
             return im.read_json(im.offline_chart_file(self.offline, ysym), "offline chart")
-        self._wait("yahoo")
-        return im.yahoo_get(im.chart_path(ysym, "1d", "5m"))
+        self._wait("moneycontrol")
+        return im.price_chart(ysym, "1d", "5m")
 
 
 # ---------------------------------------------------------------- watch list

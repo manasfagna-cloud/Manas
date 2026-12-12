@@ -112,8 +112,10 @@ indices all work.
   A ₹1,00,000 round trip costs about ₹83. On a tight stop that can be a big
   share of the risk, and `/india-risk` refuses trades where it eats the
   reward. Your contract note is the real figure.
-- **Data.** Prices come from Yahoo Finance's free, unofficial, delayed chart
-  endpoints. Universe files come from NSE's index CSVs. Filings and results
+- **Data.** Prices come from Moneycontrol's chart feed (1-, 5-, 15-minute
+  and daily bars, the feed behind Moneycontrol's own charts), with
+  Tickertape's quotes as a backup for the latest price. Both are free,
+  unofficial and undocumented. Universe files come from NSE's index CSVs. Filings and results
   come from NSE's and BSE's website JSON (NSE moved to www.nseindia.in in
   November 2026; the tools try it first, then .com). Headlines come from
   Yahoo and Google News RSS. All of these are unofficial and can change or

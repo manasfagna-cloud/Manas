@@ -12,7 +12,7 @@ the session from your entry, plus the same rule on every past session in the dat
     python3 replay.py chart --from                 # ASCII fan chart of the saved run
 
 How it works:
-  1. Fetch 60 days of 5-minute bars (Yahoo, range=60d interval=5m, one request). Keep only FULL
+  1. Fetch 60 days of 5-minute bars (Moneycontrol's chart feed, one request). Keep only FULL
      sessions before the plan's date: all 75 bars, 09:15 to 15:30 IST. Short days (a halt, a
      missing bar, a special session) and the plan's own day are left out.
   2. The pool: for every bar slot 1..74, each past session's bar as ratios to the previous bar's
@@ -73,7 +73,7 @@ def minutes(t):
 def fetch_text(ysym, offline):
     if offline:
         return im.read_text(im.offline_chart_file(offline, ysym, ("-60d5m", "")))
-    return im.yahoo_get(im.chart_path(ysym, "60d", "5m"))
+    return im.price_chart(ysym, "60d", "5m")
 
 
 def parse_bars(ser, now_utc):
@@ -287,7 +287,7 @@ def normalize_plan(raw, src="flags"):
     if str(raw.get("side") or "buy").lower() not in ("buy", "long"):
         raise TMError("this pack replays longs only")
     if str(raw.get("interval") or "5m") != "5m":
-        raise TMError("5-minute bars only: Yahoo keeps 60 days of 5-min bars but only about 7 days of 1-min bars")
+        raise TMError("5-minute bars only: 60 days of 5-minute bars, but only about a week of 1-minute bars")
     try:
         date = datetime.date.fromisoformat(str(raw.get("date") or "")).isoformat()
     except ValueError:
@@ -398,7 +398,7 @@ def verdict_notes(mc, cost_r=None):
     return notes
 
 
-def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo", cfg=None):
+def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="moneycontrol", cfg=None):
     if not 1 <= replays <= 1000000:
         raise TMError("--replays must be between 1 and 1,000,000")
     if not 0 <= window <= 10:
@@ -568,7 +568,7 @@ def compute(a):
     plan = load_plan(a, now)
     cfg = im.read_json(a.config, "config", required=False, default={}) or {}
     text = fetch_text(plan["symbol"], a.offline)
-    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, "offline" if a.offline else "yahoo", cfg)
+    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, "offline" if a.offline else "moneycontrol", cfg)
 
 
 def cmd_run(a):
