@@ -8,8 +8,9 @@ description: >-
   grid, cash, position cap, blocked list, no shorts or leverage unless you allow
   them) and says PASS or BLOCK. Keeps a journal of trades you took yourself.
   Use when the user says "how many shares", "size this", "is this within my
-  risk", "risk check", "log my trade", or after /india-exit writes a plan.
-argument-hint: "[size|check|journal add|close|show]"
+  risk", "risk check", "log my trade", "my capital is 2 lakh", "max loss 1000
+  a trade", "set my limits", or after /india-exit writes a plan.
+argument-hint: "[limits|size|check|journal add|close|show] [--capital 2L --max-loss 1000]"
 ---
 
 # india-risk
@@ -18,7 +19,8 @@ Sizes and checks. It never places an order. A ticket is a plain proposal: if you
 take the trade, you place it yourself in your broker's app.
 
 ```bash
-cp "${CLAUDE_SKILL_DIR}/config.example.json" trader-india/config.json   # once, then edit
+python3 "${CLAUDE_SKILL_DIR}/risk.py" limits --capital "2 lakh" --max-loss 1000 --max-daily-loss 3000
+python3 "${CLAUDE_SKILL_DIR}/risk.py" limits            # show what is in force
 python3 "${CLAUDE_SKILL_DIR}/risk.py" size              # plan.json -> trader-india/ticket.json
 python3 "${CLAUDE_SKILL_DIR}/risk.py" check             # PASS / BLOCK, exit 1 on a block
 python3 "${CLAUDE_SKILL_DIR}/risk.py" journal add --fill 1266.50
@@ -26,22 +28,37 @@ python3 "${CLAUDE_SKILL_DIR}/risk.py" journal close RELIANCE --exit 1276.40
 python3 "${CLAUDE_SKILL_DIR}/risk.py" journal show
 ```
 
-## Config (`trader-india/config.json`)
+## Limits from chat
 
-| key | example | meaning |
-| --- | --- | --- |
-| `capital_inr` | 200000 | the rupees this is for |
-| `cash_buffer_pct` | 10 | cash never used |
-| `max_position_pct` | 50 | one position at most this share of capital |
-| `max_order_inr` / `min_order_inr` | 100000 / 1000 | order value limits |
-| `max_loss_per_trade_inr` | 1000 | loss at the stop, charges included |
-| `max_daily_loss_inr` | 3000 | today's losses plus the max loss of open trades |
-| `max_trades_per_day` | 3 | entries a day |
-| `min_reward_risk` | 1.0 | after charges |
-| `no_entries_before` / `no_entries_after` / `flat_by` | 09:30 / 15:00 / 15:10 | IST |
-| `blocked` | [] | symbols never to trade |
-| `allow_short` / `allow_leverage` / `leverage` | false / false / 1 | |
-| `charges` | `{"brokerage_flat": 20, "brokerage_pct": 0.03}` | your broker's plan |
+The user says their limits in plain words; you pass them as options. Amounts can
+be written the Indian way: `200000`, `2,00,000`, `"2 lakh"`, `2L`, `"1.5 crore"`,
+`1.5cr`, `50k`, `"Rs 1,000"`, `₹1,000`.
+
+- `limits --...` saves them to `trader-india/config.json` and later runs reuse
+  them. Use it whenever the user states a limit they mean to keep ("my capital is
+  2 lakh", "never lose more than 1,000 a trade").
+- The same options on `size` or `check` apply to that run only ("just for this
+  one, risk 500"). Pass the same one-off options to both `size` and `check`.
+- An option beats `config.json`, which beats the pack's defaults. Every report
+  ends with "Your limits: ..." and "Pack defaults ...".
+
+| option | config key | default | meaning |
+| --- | --- | --- | --- |
+| `--capital` | `capital_inr` | none: ask | the rupees this is for |
+| `--max-loss` | `max_loss_per_trade_inr` | 1000 | loss at the stop, charges included |
+| `--max-daily-loss` | `max_daily_loss_inr` | 3000 | today's losses plus the max loss of open trades |
+| `--max-trades` | `max_trades_per_day` | 3 | entries a day |
+| `--min-rr` | `min_reward_risk` | 1.0 | after charges |
+| `--max-position-pct` | `max_position_pct` | 50 | one position at most this share of capital |
+| `--max-order` / `--min-order` | `max_order_inr` / `min_order_inr` | 100000 / 1000 | order value limits |
+| `--buffer-pct` | `cash_buffer_pct` | 10 | cash never used |
+| `--no-entries-before` / `--no-entries-after` / `--flat-by` | same names | 09:30 / 15:00 / 15:10 | IST, HH:MM |
+| `--block SYMBOL` (repeat) | `blocked` | [] | adds to the list of stocks never to trade |
+| `--brokerage-flat` / `--brokerage-pct` | `charges` | 20 / 0.03 | your broker's plan |
+| `--allow-leverage --leverage N` / `--no-leverage` | `allow_leverage`, `leverage` | off | |
+| (config file only) | `allow_short` | false | |
+
+`config.example.json` is a full file to copy if the user would rather edit JSON.
 
 ## Charges (estimates)
 
@@ -69,8 +86,17 @@ config.
 
 ## Steps
 
-1. Run `size`, then `check`. Read the share count, the max loss with charges and
+1. If no capital is set (`size` says "no capital set", or this is the first use),
+   ask the user two things in one message: the rupees this trading is for, and
+   the most they will lose on one trade. Offer the other defaults in one line
+   (₹3,000 a day, 3 trades, entries 09:30 to 15:00 IST, flat by 15:10) and ask
+   whether to change any. Save the answers with `limits`. Never invent a capital.
+2. When the user states a new limit at any point, save it with `limits`, or pass
+   it to `size` and `check` if they say it is just for this trade.
+3. Run `size`, then `check`. Read the share count, the max loss with charges and
    every BLOCK reason.
-2. A PASS is a rules check, not a recommendation. If the user takes the trade
+   Tell the user which limits were theirs and which were defaults (the last two
+   lines of each report).
+4. A PASS is a rules check, not a recommendation. If the user takes the trade
    in their broker's app, log it with `journal add`, and log the exit with
    `journal close`, so tomorrow's limits are right.

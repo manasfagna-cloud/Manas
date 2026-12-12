@@ -76,9 +76,15 @@ reads what the last one wrote:
 ```
 
 Then, if you take it, you place the order in your broker's app and log it with
-`/india-risk journal add`. Log the exit with `journal close`. Copy
-`india-risk/config.example.json` to `trader-india/config.json` first and set
-your capital and limits.
+`/india-risk journal add`. Log the exit with `journal close`.
+
+Set your limits by just saying them in chat: "my capital is 2 lakh, max loss
+₹1,000 a trade, ₹3,000 a day". `/india-risk` saves them (`risk.py limits
+--capital "2 lakh" --max-loss 1000 --max-daily-loss 3000`) and uses them from
+then on; "just for this trade, risk 500" applies to one trade only. If you have
+not given a capital, Claude asks for it instead of guessing. Editing
+`trader-india/config.json` by hand (start from `india-risk/config.example.json`)
+works too.
 
 Symbols: `RELIANCE` means NSE. `NSE:TCS`, `BSE:RELIANCE`, `RELIANCE.BO`, a
 six-digit BSE code (`500325`), `M&M`, `BAJAJ-AUTO`, and the `^NSEI` / `^BSESN`

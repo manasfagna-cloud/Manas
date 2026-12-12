@@ -10,6 +10,18 @@ it writes a ticket you can read, and you place the trade yourself at your broker
     python3 risk.py journal add               # you placed the ticket yourself: log it (--fill PRICE)
     python3 risk.py journal close RELIANCE --exit 1276.40
     python3 risk.py journal show              # today's trades and how much of your limits they use
+    python3 risk.py limits --capital "2 lakh" --max-loss 1000 --max-daily-loss 3000
+                                              # save the limits you say in chat to trader-india/config.json
+    python3 risk.py limits                    # show the limits in force, yours and the pack's defaults
+    python3 risk.py size --capital 2L --max-loss 1500   # or give them for one run only
+
+Limits from chat: every limit has an option (--capital, --max-loss, --max-daily-loss,
+--max-trades, --min-rr, --max-position-pct, --max-order, --min-order, --buffer-pct,
+--no-entries-before, --no-entries-after, --flat-by, --block, --brokerage-flat,
+--brokerage-pct, --allow-leverage/--leverage). An option beats trader-india/config.json, which
+beats the pack's defaults. Amounts read the way people say them: 200000, 2,00,000, "2 lakh",
+2L, "1.5 crore", 1.5cr, 50k, Rs 1,000, ₹1,000. Every report says which limits are yours and
+which are defaults.
 
 size   The whole shares that fit inside four limits, the smallest wins:
          loss      qty x (entry - stop) + the round trip's charges at the stop <= max_loss_per_trade_inr
@@ -39,6 +51,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -72,11 +85,103 @@ def f(x):
         return None
 
 
-def load_config(path):
+# (option, config key, kind, words for reports)
+LIMITS = [
+    ("--capital", "capital_inr", "money", "capital"),
+    ("--max-loss", "max_loss_per_trade_inr", "money", "max loss a trade"),
+    ("--max-daily-loss", "max_daily_loss_inr", "money", "max loss a day"),
+    ("--max-trades", "max_trades_per_day", "int", "trades a day"),
+    ("--min-rr", "min_reward_risk", "float", "min reward:risk"),
+    ("--max-position-pct", "max_position_pct", "float", "max position % of capital"),
+    ("--max-order", "max_order_inr", "money", "max order"),
+    ("--min-order", "min_order_inr", "money", "min order"),
+    ("--buffer-pct", "cash_buffer_pct", "float", "cash buffer %"),
+    ("--no-entries-before", "no_entries_before", "time", "no entries before"),
+    ("--no-entries-after", "no_entries_after", "time", "no entries after"),
+    ("--flat-by", "flat_by", "time", "flat by"),
+    ("--leverage", "leverage", "float", "leverage"),
+]
+MONEY_WORDS = {"k": 1e3, "thousand": 1e3, "l": 1e5, "lac": 1e5, "lacs": 1e5, "lakh": 1e5, "lakhs": 1e5,
+               "cr": 1e7, "crore": 1e7, "crores": 1e7}
+
+
+def parse_money(text):
+    """'2 lakh' -> 200000.0; also 2L, 2,00,000, '1.5 crore', 1.5cr, 50k, Rs 1,000, INR 1000."""
+    t = str(text).strip().lower().replace("₹", "").replace(",", "")
+    t = re.sub(r"^(?:rs\.?|inr)\s*", "", t).strip()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z]*)\.?$", t)
+    if not m or (m.group(2) and m.group(2) not in MONEY_WORDS):
+        raise RiskError("%r is not an amount: write it like 200000, 2,00,000, 2 lakh, 2L, 1.5 crore or 50k" % text)
+    v = float(m.group(1)) * MONEY_WORDS.get(m.group(2), 1)
+    if v < 0:
+        raise RiskError("an amount cannot be negative: %r" % text)
+    return v
+
+
+def _cast(kind, text, flag):
+    if kind == "money":
+        return parse_money(text)
+    if kind == "time":
+        im.parse_hhmm(text, flag)
+        h, m = str(text).strip().split(":")
+        return "%02d:%02d" % (int(h), int(m))
+    try:
+        v = float(str(text).strip().rstrip("%").rstrip("x").rstrip("X"))
+    except ValueError:
+        raise RiskError("%s wants a number, not %r" % (flag, text))
+    return int(v) if kind == "int" else v
+
+
+def chat_limits(a):
+    """The limits given as options on this run: {config key: value}."""
+    out = {}
+    for flag, key, kind, _ in LIMITS:
+        v = getattr(a, flag[2:].replace("-", "_"), None)
+        if v is not None:
+            out[key] = _cast(kind, v, flag)
+    if getattr(a, "block", None):
+        out["blocked"] = [im.normalize(b) for b in a.block]
+    if getattr(a, "allow_leverage", None):
+        out["allow_leverage"] = True
+    if getattr(a, "no_leverage", None):
+        out["allow_leverage"], out["leverage"] = False, 1
+    charges = {}
+    if getattr(a, "brokerage_flat", None) is not None:
+        charges["brokerage_flat"] = parse_money(a.brokerage_flat)
+    if getattr(a, "brokerage_pct", None) is not None:
+        charges["brokerage_pct"] = _cast("float", a.brokerage_pct, "--brokerage-pct")
+    if charges:
+        out["charges"] = charges
+    return out
+
+
+def merge_blocked(old, new):
+    out = [im.normalize(b) for b in old or []]
+    return out + [b for b in new if b not in out]
+
+
+def load_config(path, a=None, require_capital=True):
+    file_doc = im.read_json(path, "config", required=False, default={}) or {}
+    if not isinstance(file_doc, dict):
+        raise RiskError("%s should be a JSON object" % path)
     cfg = im.read_config(path, DEFAULTS)
-    if f(cfg.get("capital_inr")) is None or f(cfg["capital_inr"]) <= 0:
-        raise RiskError("no \"capital_inr\" in %s: copy config.example.json from the india-risk folder to %s and set "
-                        "the rupees this is for" % (path, path))
+    over = chat_limits(a) if a is not None else {}
+    yours = {k for k in file_doc if not k.startswith("_")} | set(over)
+    if "charges" in over:
+        cfg["charges"] = dict(cfg.get("charges") or {}, **over.pop("charges"))
+    if "blocked" in over:
+        over["blocked"] = merge_blocked(cfg.get("blocked"), over["blocked"])
+    cfg.update(over)
+    cfg["_yours"] = sorted(yours)
+    if require_capital and (f(cfg.get("capital_inr")) is None or f(cfg["capital_inr"]) <= 0):
+        raise RiskError("no capital set. Ask the user how many rupees this trading is for and their max loss a trade, "
+                        "then run: risk.py limits --capital \"2 lakh\" --max-loss 1000 (or add --capital to this "
+                        "command)")
+    cap, per, day = f(cfg.get("capital_inr")), f(cfg.get("max_loss_per_trade_inr")), f(cfg.get("max_daily_loss_inr"))
+    if cap and per and per >= cap:
+        raise RiskError("max loss a trade (%s) is not below capital (%s): check the amounts" % (im.inr(per, 0), im.inr(cap, 0)))
+    if per and day and day < per:
+        raise RiskError("max loss a day (%s) is below max loss a trade (%s): no trade could pass" % (im.inr(day, 0), im.inr(per, 0)))
     lev = f(cfg.get("leverage")) or 1
     if cfg.get("allow_leverage") and not 1 <= lev <= MAX_LEVERAGE:
         raise RiskError("leverage must be between 1 and %d" % MAX_LEVERAGE)
@@ -432,9 +537,56 @@ def _tickets(path):
     return items
 
 
+def limits_lines(cfg):
+    yours = set(cfg.get("_yours") or [])
+    mine, dflt = [], []
+    for _, key, kind, words in LIMITS:
+        v = cfg.get(key)
+        if v is None or (key == "leverage" and not cfg.get("allow_leverage")):
+            continue
+        shown = im.inr(v, 0) if kind == "money" else ("%g" % v if isinstance(v, (int, float)) else str(v))
+        (mine if key in yours else dflt).append("%s %s" % (words, shown))
+    if cfg.get("blocked"):
+        (mine if "blocked" in yours else dflt).append("blocked %s" % ", ".join(im.display(im.normalize(b))
+                                                                            for b in cfg["blocked"]))
+    ch = cfg.get("charges") or {}
+    if "brokerage_flat" in ch or "brokerage_pct" in ch:
+        b = "brokerage " + " / ".join(x for x in (
+            im.inr(ch["brokerage_flat"], 0) + " an order" if "brokerage_flat" in ch else "",
+            "%g%%" % ch["brokerage_pct"] if "brokerage_pct" in ch else "") if x)
+        (mine if "charges" in yours else dflt).append(b)
+    out = []
+    if mine:
+        out.append("Your limits: " + "; ".join(mine) + ".")
+    if dflt:
+        out.append("Pack defaults (say if you want them different): " + "; ".join(dflt) + ".")
+    return out
+
+
+def cmd_limits(a):
+    over = chat_limits(a)
+    cfg = load_config(a.config, a, require_capital=False)
+    if over:
+        doc = im.read_json(a.config, "config", required=False, default={}) or {}
+        if "charges" in over:
+            doc["charges"] = dict(doc.get("charges") or {}, **over.pop("charges"))
+        if "blocked" in over:
+            over["blocked"] = merge_blocked(doc.get("blocked"), over["blocked"])
+        doc.update(over)
+        doc.setdefault("_readme", "Your india-risk limits. Set from chat with risk.py limits; edit freely.")
+        im.write_json(a.config, doc)
+        cfg = load_config(a.config, None, require_capital=False)
+        print("Saved to %s." % a.config)
+    if f(cfg.get("capital_inr")) is None:
+        print("No capital set yet. Tell me the rupees this trading is for and your max loss a trade, e.g. "
+              "risk.py limits --capital \"2 lakh\" --max-loss 1000.")
+    print("\n".join(limits_lines(cfg)))
+    return 0
+
+
 def cmd_size(a):
     now = im.parse_now(a.now)
-    cfg = load_config(a.config)
+    cfg = load_config(a.config, a)
     plan = im.read_json(a.plan, "plan (run /india-exit first)")
     t, notes = size(plan, cfg, load_prices(a.prices), im.read_json(a.portfolio, "portfolio", required=False), now)
     if not a.no_write:
@@ -442,7 +594,7 @@ def cmd_size(a):
     if a.json:
         print(json.dumps(dict(t, notes=notes), indent=2, ensure_ascii=False))
         return 0
-    print("\n".join(size_lines(t, notes)))
+    print("\n".join(size_lines(t, notes) + limits_lines(cfg)))
     if not a.no_write:
         print("Wrote %s. Next: risk.py check. %s" % (a.out, NOTE))
     return 0
@@ -450,12 +602,12 @@ def cmd_size(a):
 
 def cmd_check(a):
     now = im.parse_now(a.now)
-    cfg = load_config(a.config)
+    cfg = load_config(a.config, a)
     res = check(_tickets(a.ticket), cfg, im.read_json(a.portfolio, "portfolio", required=False),
                 load_prices(a.prices), im.read_json(a.journal, "journal", required=False, default={}), now)
     if not a.no_write:
         im.write_json(a.out, dict(res, checked_at=im.iso(im.utc_now()), ticket_file=a.ticket))
-    print(json.dumps(res, indent=2, ensure_ascii=False) if a.json else "\n".join(check_lines(res)))
+    print(json.dumps(res, indent=2, ensure_ascii=False) if a.json else "\n".join(check_lines(res) + limits_lines(cfg)))
     return 1 if res["block"] else 0
 
 
@@ -464,7 +616,7 @@ def cmd_journal(a):
     today = im.to_ist(now).date().isoformat()
     journal = im.read_json(a.journal, "journal", required=False, default={"trades": []}) or {"trades": []}
     journal.setdefault("trades", [])
-    cfg = im.read_config(a.config, DEFAULTS)
+    cfg = load_config(a.config, a, require_capital=False)
     if a.action == "add":
         t = _tickets(a.ticket)[0]
         sym = im.normalize(t["symbol"])
@@ -522,6 +674,15 @@ def main(argv=None):
         p.add_argument("--config", default=P["config"])
         p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 09:46"')
         p.add_argument("--holidays", default=im.HOLIDAYS_FILE)
+        g = p.add_argument_group("limits from chat (beat config.json for this run; 'limits' saves them)")
+        for flag, _key, kind, words in LIMITS:
+            g.add_argument(flag, metavar="AMOUNT" if kind == "money" else ("HH:MM" if kind == "time" else "N"),
+                           help=words)
+        g.add_argument("--block", action="append", metavar="SYMBOL", help="add a stock you will not trade (repeatable)")
+        g.add_argument("--brokerage-flat", metavar="AMOUNT", help="brokerage a side in rupees (cap)")
+        g.add_argument("--brokerage-pct", metavar="PCT", help="brokerage a side as a percent of value")
+        g.add_argument("--allow-leverage", action="store_true", help="allow intraday leverage (use with --leverage)")
+        g.add_argument("--no-leverage", action="store_true", help="turn leverage back off")
 
     p = sub.add_parser("size", help="size the plan into a ticket")
     common(p)
@@ -540,6 +701,8 @@ def main(argv=None):
     p.add_argument("--out", default=P["risk"])
     p.add_argument("--no-write", action="store_true")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("limits", help="save the limits you said in chat, or show the ones in force")
+    common(p)
     p = sub.add_parser("journal", help="log trades you placed yourself")
     common(p)
     p.add_argument("action", choices=["add", "close", "show"])
@@ -556,7 +719,7 @@ def main(argv=None):
         return 1
     try:
         im.use_holidays_file(a.holidays)
-        return {"size": cmd_size, "check": cmd_check, "journal": cmd_journal}[a.cmd](a)
+        return {"size": cmd_size, "check": cmd_check, "journal": cmd_journal, "limits": cmd_limits}[a.cmd](a)
     except (RiskError, im.MarketError) as e:
         print("risk.py: %s" % e, file=sys.stderr)
         return 1

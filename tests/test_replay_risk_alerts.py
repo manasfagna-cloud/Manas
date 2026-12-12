@@ -181,7 +181,66 @@ class Risk(ToolCase):
     def test_config_required(self):
         code, out = self.run_tool("size", "--config", "missing.json", "--plan", "plan.json", "--now", NOW)
         self.assertEqual(code, 1)
-        self.assertIn("capital_inr", out)
+        self.assertIn("Ask the user", out)
+
+    def test_capital_from_chat_without_a_config(self):
+        code, out = self.run_tool("size", "--config", "missing.json", "--prices", "none.json", "--portfolio",
+                                  "none.json", "--plan", "plan.json", "--no-write", "--now", NOW,
+                                  "--capital", "2 lakh", "--max-loss", "Rs 1,000")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Your limits: capital ₹2,00,000; max loss a trade ₹1,000", out)
+        self.assertIn("Pack defaults", out)
+        self.assertFalse(os.path.exists("missing.json"))
+
+    def test_chat_limit_beats_config_for_one_run(self):
+        code, out = self.size("--max-loss", "300")
+        self.assertEqual(code, 0, out)
+        t = self.get("ticket.json")
+        self.assertEqual(t["decided_by"], "loss")
+        self.assertLessEqual(t["max_loss"], 300)
+        self.assertEqual(self.get("config.json")["max_loss_per_trade_inr"], 1000)
+
+    def test_limits_saves_and_reuses(self):
+        code, out = self.run_tool("limits", "--config", "new.json", "--capital", "1.5L", "--max-loss", "₹500",
+                                  "--max-trades", "2", "--block", "tcs", "--flat-by", "15:05")
+        self.assertEqual(code, 0, out)
+        doc = self.get("new.json")
+        self.assertEqual(doc["capital_inr"], 150000)
+        self.assertEqual(doc["max_loss_per_trade_inr"], 500)
+        self.assertEqual(doc["max_trades_per_day"], 2)
+        self.assertEqual(doc["flat_by"], "15:05")
+        self.assertEqual(doc["blocked"], ["TCS.NS"])
+        code, out = self.run_tool("limits", "--config", "new.json", "--block", "INFY")
+        self.assertEqual(self.get("new.json")["blocked"], ["TCS.NS", "INFY.NS"])
+        self.assertEqual(self.get("new.json")["capital_inr"], 150000)
+        code, out = self.run_tool("size", "--config", "new.json", "--prices", "none.json", "--portfolio", "none.json",
+                                  "--plan", "plan.json", "--no-write", "--now", NOW)
+        self.assertEqual(code, 0, out)
+        self.assertIn("max loss a trade ₹500", out)
+
+    def test_limits_with_nothing_set_asks(self):
+        code, out = self.run_tool("limits", "--config", "none-yet.json")
+        self.assertEqual(code, 0, out)
+        self.assertIn("No capital set yet", out)
+        self.assertFalse(os.path.exists("none-yet.json"))
+
+    def test_amounts_in_indian_words(self):
+        pm = self.mod.parse_money
+        for text, want in [("200000", 2e5), ("2,00,000", 2e5), ("2 lakh", 2e5), ("2L", 2e5), ("2 lakhs", 2e5),
+                           ("1.5 crore", 1.5e7), ("1.5cr", 1.5e7), ("50k", 5e4), ("Rs 1,000", 1e3),
+                           ("₹1,000", 1e3), ("INR 5000", 5e3)]:
+            self.assertEqual(pm(text), want, text)
+        for bad in ("2 bananas", "", "lakh", "-5"):
+            with self.assertRaises(self.mod.RiskError):
+                pm(bad)
+
+    def test_nonsense_limits_refused(self):
+        code, out = self.size("--max-loss", "5 lakh")
+        self.assertEqual(code, 1)
+        self.assertIn("not below capital", out)
+        code, out = self.size("--max-daily-loss", "500")
+        self.assertEqual(code, 1)
+        self.assertIn("no trade could pass", out)
 
 
 class Alerts(ToolCase):
