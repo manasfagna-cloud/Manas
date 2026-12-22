@@ -136,6 +136,9 @@ random walks on the NSE session grid, with a scripted breakout morning; they are
 not real market data. The tests also check that every skill carries the same
 `inmarket.py`, that the skill files are valid, and that no code talks to a
 broker. After editing `common/inmarket.py`, run `python3 tools/sync_common.py`.
+To use the skills in the Claude app on your phone, run `python3 tools/build_phone_zips.py`
+and upload the zips in `phone-skills/` to claude.ai (Settings, Capabilities, Skills).
+On Windows, type `python` where these say `python3`.
 
 ## Fine print
 
