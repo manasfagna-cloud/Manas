@@ -19,9 +19,9 @@ An alert is information, never an order: nothing here talks to a broker.
 --now "2026-12-11 09:46" pins the clock (IST); --offline DIR reads saved chart JSON
 (<SYMBOL>.json, e.g. RELIANCE.NS.json) instead of the network.
 
-Quotes come from Google Finance's quote page for .NS / .BO symbols and the ^NSEI / ^BSESN /
-^NSEBANK indices; if it fails, from TradingView's (or Moneycontrol's) 1-minute bars, then
-Tickertape. All are free, unofficial and can lag.
+Quotes for .NS / .BO symbols and the ^NSEI / ^BSESN / ^NSEBANK indices come from
+TradingView's (or Moneycontrol's) 1-minute bars, then Tickertape. All are free, unofficial
+and can lag.
 Good enough to ring an alert or check a size; your broker's price is the one that
 fills. Exit codes: check 0 = rang, 1 = nothing rang; clock 0 = open, 1 = closed.
 """
@@ -109,8 +109,8 @@ def quote_of(doc, ysym):
 
 
 def get_quotes(symbols, offline=None, pause=PAUSE):
-    """{YSYM: quote} and [errors]. Google Finance's quote first; then TradingView or Moneycontrol
-    1-minute bars (which also give today's open); then Tickertape. One request per symbol, paced."""
+    """{YSYM: quote} and [errors]. TradingView or Moneycontrol 1-minute bars (which also give
+    today's open), then Tickertape. One symbol at a time, paced."""
     quotes, errors = {}, []
     for i, ysym in enumerate(symbols):
         try:

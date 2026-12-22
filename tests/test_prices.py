@@ -1,5 +1,5 @@
 """The online price path: TradingView's chart socket and Moneycontrol's chart feed for bars,
-Google Finance (then the bars, then Tickertape) for quotes. No network: fakes answer in the
+the bars, then Tickertape, for quotes. No network: fakes answer in the
 shapes those sites use, with synthetic numbers."""
 
 import datetime
@@ -69,11 +69,10 @@ class FakeTV:
 
 
 class FakeSites:
-    def __init__(self, charts=None, mc_down=False, tt_quote=None, google=None):
+    def __init__(self, charts=None, mc_down=False, tt_quote=None):
         self.charts = charts or {}       # Moneycontrol symbol -> rows
         self.mc_down = mc_down
         self.tt_quote = tt_quote
-        self.google = google or {}       # Google Finance symbol -> page
         self.urls = []
 
     def __call__(self, url):
@@ -94,11 +93,6 @@ class FakeSites:
             return json.dumps({"success": True, "data": {"stocks": [{"sid": "DEMO", "ticker": q["text"]}]}})
         if u.netloc == "quotes-api.tickertape.in":
             return json.dumps({"success": True, "data": [self.tt_quote]})
-        if u.netloc == "www.google.com":
-            page = self.google.get(urllib.parse.unquote(u.path.rsplit("/", 1)[-1]))
-            if page is None:
-                raise im.MarketError("Google Finance answered HTTP 404")
-            return page
         raise AssertionError("unexpected host " + u.netloc)
 
 
@@ -124,7 +118,7 @@ class Prices(ToolCase):
         f = self.fake(charts={"DEMO": self.rows})
         now = im.parse_now("2026-12-11 11:00")
         doc = im.price_chart("DEMO.NS", "1d", "5m", now)
-        url = f.urls[-1]
+        url = f.urls[0]
         self.assertIn("/techCharts/indianMarket/stock/history?symbol=DEMO&resolution=5&countback=150", url)
         meta = doc["chart"]["result"][0]["meta"]
         bars = im.bars_of(im.parse_chart(doc, "DEMO.NS"))
@@ -156,11 +150,13 @@ class Prices(ToolCase):
         f = self.fake(charts={"in;NSX": self.rows, "DEMOB": self.rows, "M&M": self.rows})
         now = im.parse_now(NOW)
         im.price_chart("^NSEI", "5d", "5m", now)
-        self.assertIn("/techCharts/history?symbol=in%3BNSX", f.urls[-1])
+        self.assertIn("/techCharts/indianMarket/index/history?symbol=in%3BNSX&resolution=5", f.urls[0])
+        f.urls.clear()
         im.price_chart(im.normalize("BSE:DEMO"), "5d", "5m", now)
-        self.assertIn("symbol=DEMOB", f.urls[-1])
+        self.assertTrue(any("symbol=DEMOB&resolution=5" in u for u in f.urls), f.urls)
+        f.urls.clear()
         im.price_chart(im.normalize("M&M"), "1d", "1m", now)
-        self.assertIn("symbol=M%26M&resolution=1&countback=750", f.urls[-1])
+        self.assertIn("symbol=M%26M&resolution=1&countback=750", f.urls[0])
         with self.assertRaises(im.MarketError):
             im.price_chart("^NOSUCH", "1d", "5m", now)
 
@@ -183,6 +179,55 @@ class Prices(ToolCase):
         data, failed = im.price_charts(["DEMO.NS", "NOPE.NS"], "5d", "5m", pause=0)
         self.assertIn("DEMO.NS", data)
         self.assertIn("no 5m bars", failed["NOPE.NS"])
+
+    def test_moneycontrol_bars_after_the_close_are_dropped(self):
+        # Moneycontrol's real 1-minute tail for RELIANCE on 2026-12-22: 15:27 to 15:31 IST
+        raw = {"s": "ok", "t": [1797933420, 1797933480, 1797933540, 1797933600, 1797933660],
+               "o": [1231.9, 1231.7, 1233.1, 1234.0, 1234.0], "h": [1233.1, 1233.4, 1234.0, 1234.0, 1234.0],
+               "l": [1231.6, 1231.7, 1233.1, 1234.0, 1234.0], "c": [1231.8, 1233.1, 1233.9, 1234.0, 1234.0],
+               "v": [82516, 86346, 58403, 500, -7813276]}
+        res = im.udf_to_chart(raw, "RELIANCE.NS", "1m")["chart"]["result"][0]
+        self.assertEqual(im.ist_of_ts(res["timestamp"][-1]).time(), datetime.time(15, 29))
+        self.assertEqual(res["meta"]["regularMarketPrice"], 1233.9)
+        self.assertTrue(all(v is None or v >= 0 for v in res["indicators"]["quote"][0]["volume"]))
+
+    def test_previous_close_is_the_daily_close(self):
+        # the last 5-minute bar of yesterday is not NSE's close; the daily bar is
+        day = datetime.date(2026, 12, 10)
+        daily = [(im.ts_of(im.ist_to_utc(datetime.datetime.combine(day, datetime.time(0, 0)))),
+                  1, 1, 1, 1234.5, 0)]
+        sites = self.fake(charts={"DEMO": self.rows})
+        orig = sites.__call__
+
+        def answer(url):
+            if "resolution=D" in url:
+                sites.urls.append(url)
+                return json.dumps(udf(daily))
+            return orig(url)
+        self.im._opener = answer
+        doc = im.price_chart("DEMO.NS", "1d", "5m", im.parse_now("2026-12-11 11:00"))
+        self.assertEqual(doc["chart"]["result"][0]["meta"]["previousClose"], 1234.5)
+
+    def test_tradingview_session_survives_a_bad_symbol(self):
+        im._tv_connect = lambda: FakeTV({"NSE:DEMO": self.rows})
+        tv = im.TradingView()
+        with self.assertRaisesRegex(im.MarketError, "has no NSE:NOPE"):
+            tv.bars("NSE:NOPE", "5", 10)
+        self.assertIn('"remove_series"', tv.conn.sent[-1])
+        self.assertEqual(len(tv.bars("NSE:DEMO", "5", 10)), 10)
+
+    def test_tickertape_real_quote_shape(self):
+        # the quotes API's real row: price, c = previous close, ts in epoch milliseconds
+        self.fake(tt_quote={"sid": "DEMO", "type": "stock", "exchange": "NSE", "price": 1235, "o": 1234.6,
+                            "h": 1237.5, "l": 1219.2, "c": 1235.5, "change": -0.5, "ts": 1797935399000})
+        q = im.tickertape_quote("DEMO.NS")
+        self.assertEqual(q, {"price": 1235.0, "prev_close": 1235.5, "time": "2026-12-22T10:29:59Z",
+                             "source": "tickertape"})
+        im._tt_sids.clear()
+        with self.assertRaisesRegex(im.MarketError, "is the NSE one"):
+            im.tickertape_quote("DEMO.BO")
+        with self.assertRaisesRegex(im.MarketError, "no BSE scrip codes"):
+            im.tickertape_quote("500325.BO")
 
     def test_tickertape_quote(self):
         f = self.fake(tt_quote={"sid": "DEMO", "price": 1270.5, "change": -4.5, "date": "2026-12-11T04:16:00.000Z"})
@@ -258,15 +303,6 @@ class ScannerOnline(ToolCase):
         self.assertEqual(self.get("w.json")["source"], "moneycontrol")
         self.assertIn("20-day closing-high breakout", out)
 
-
-
-GOOGLE_PAGE = """<html><body><div class="zzDege">Demo Ltd</div>
-<div jscontroller="NdbN0c" data-mid="/g/x" data-last-price="1270.5" data-last-normal-market-timestamp="1796962560"
- data-currency-code="INR"><div class="YMlKec fxKbKc">&#8377;1,270.50</div></div>
-<div class="gyFHrc"><span class="w7GHbc"><div class="mfs7Fc">Previous close</div></span>
-<span><div class="P6K39c">&#8377;1,265.00</div></span></div>
-<div class="gyFHrc"><div class="mfs7Fc">Day range</div><div class="P6K39c">&#8377;1,250.00 - &#8377;1,272.00</div></div>
-<div class="YMlKec">&#8377;99.00</div></body></html>"""
 
 
 class TradingViewBars(ToolCase):
@@ -372,7 +408,7 @@ class WebSocketFrames(ToolCase):
         self.assertEqual(im.tv_wrap("abc"), "~m~3~m~abc")
 
 
-class GoogleQuotes(ToolCase):
+class QuotesDown(ToolCase):
     tool = "alerts"
 
     def setUp(self):
@@ -385,36 +421,15 @@ class GoogleQuotes(ToolCase):
         im._opener = None
         super().tearDown()
 
-    def test_parse_page(self):
-        q = im.parse_google_quote(GOOGLE_PAGE, "DEMO.NS")
-        self.assertEqual(q, {"price": 1270.5, "prev_close": 1265.0, "time": "2026-12-11T04:16:00Z",
-                             "currency": "INR", "source": "google"})
-        with self.assertRaisesRegex(im.MarketError, "no price"):
-            im.parse_google_quote("<html>nothing</html>", "DEMO.NS")
-        with self.assertRaisesRegex(im.MarketError, "not rupees"):
-            im.parse_google_quote(GOOGLE_PAGE.replace("INR", "USD"), "DEMO.NS")
-
-    def test_symbols(self):
-        self.assertEqual(im.gf_symbol("M&M.NS"), "M&M:NSE")
-        self.assertEqual(im.gf_symbol("500325.BO"), "500325:BOM")
-        self.assertEqual(im.gf_symbol("^NSEI"), "NIFTY_50:INDEXNSE")
-
-    def test_alert_quote_from_google(self):
-        f = FakeSites(google={"DEMO:NSE": GOOGLE_PAGE})
-        im._opener = f
-        code, out = self.run_tool("quote", "DEMO", "--write", "p.json", "--now", NOW)
-        self.assertEqual(code, 0, out)
-        self.assertIn("/finance/quote/DEMO:NSE?hl=en", f.urls[0])
-        doc = self.get("p.json")
-        self.assertEqual(doc["prices"]["DEMO.NS"], 1270.5)
-        self.assertEqual(doc["detail"]["DEMO.NS"]["source"], "google")
-        self.assertIn("vs prev close 1,265.00", out)
+    def test_no_google_finance(self):
+        self.assertFalse(hasattr(im, "google_quote"))
+        self.assertNotIn("google", im.SOURCE_NAMES)
 
     def test_everything_down_lists_each_reason(self):
         im._opener = FakeSites(mc_down=True, tt_quote={"sid": "DEMO"})
         code, out = self.run_tool("quote", "DEMO", "--now", NOW)
         self.assertEqual(code, 1)
-        for word in ("Google Finance", "TradingView", "Moneycontrol", "Tickertape"):
+        for word in ("TradingView", "Moneycontrol", "Tickertape"):
             self.assertIn(word, out)
 
 

@@ -115,9 +115,10 @@ indices all work.
 - **Data.** Price bars (1-, 5-, 15-minute and daily) come from
   TradingView's chart feed, the one its own charts use, without logging in;
   Moneycontrol's chart feed takes over for any stock TradingView will not
-  give. The latest price comes from Google Finance's quote page, then
-  TradingView, Moneycontrol and Tickertape in turn. All of them are free,
-  unofficial and undocumented. Universe files come from NSE's index CSVs. Filings and results
+  give. The latest price comes from the same TradingView feed, then
+  Moneycontrol, then Tickertape. All of them are free, unofficial and
+  undocumented. (Google Finance was dropped in December 2026: it now answers
+  scripts with a browser check instead of the quote.) Universe files come from NSE's index CSVs. Filings and results
   come from NSE's and BSE's website JSON (NSE moved to www.nseindia.in in
   November 2026; the tools try it first, then .com). Headlines come from
   Yahoo and Google News RSS. All of these are unofficial and can change or

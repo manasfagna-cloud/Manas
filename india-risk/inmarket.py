@@ -22,8 +22,8 @@
     Prices           Bars (1-, 5-, 15-minute and daily): TradingView's chart socket
                      (data.tradingview.com, not logged in), then Moneycontrol's chart feed
                      (priceapi.moneycontrol.com/techCharts) if TradingView fails. The latest
-                     price: Google Finance's quote page, then TradingView, Moneycontrol and
-                     Tickertape. All are free, unofficial and undocumented: they can lag, refuse
+                     price: the last TradingView (or Moneycontrol) bar, then Tickertape.
+                     All are free, unofficial and undocumented: they can lag, refuse
                      scripts or change without notice. Never an order feed. Exchange filings (news,
                      results) come from NSE's website JSON (www.nseindia.in, NSE's domain since
                      November 2026, with www.nseindia.com as a fallback) and BSE's
@@ -36,7 +36,6 @@ This file is copied into every skill folder (tools/sync_common.py); edit common/
 import datetime
 import base64
 import gzip
-import html
 import http.cookiejar
 import json
 import os
@@ -45,11 +44,20 @@ import re
 import socket
 import ssl
 import string
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+# Windows consoles and pipes default to a code page with no rupee sign: print UTF-8 instead.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if (getattr(_stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 
 VERSION = "1.0.0"
 UA = "Mozilla/5.0 (compatible; day-trader-skill-india/1.0)"
@@ -646,10 +654,13 @@ def udf_to_chart(doc, ysym, interval, rng="5d", as_of=None):
         if interval == "1d":
             d = ist_of_ts(ts).date()
             ts = ts_of(ist_to_utc(datetime.datetime.combine(d, OPEN)))
+        elif not OPEN <= ist_of_ts(ts).time() < CLOSE:
+            continue            # Moneycontrol adds 15:30 and 15:31 bars after the close, with negative volume
         if ts in seen:
             continue
         seen.add(ts)
-        out.append((ts,) + tuple(r[1:]))
+        v = r[5] if r[5] is None or r[5] >= 0 else None
+        out.append((ts,) + tuple(r[1:5]) + (v,))
     prev = None
     if out and interval != "1d":
         last_day = ist_of_ts(out[-1][0]).date()
@@ -675,14 +686,14 @@ def mc_chart(ysym, rng, interval, now_utc=None):
     kind, sym = mc_ticker(ysym)
     now = ts_of(now_utc or utc_now())
     sessions = SESSIONS[rng] + (1 if interval != "1d" else 2)
-    path = "indianMarket/stock/history" if kind == "stock" else "history"
+    path = "indianMarket/%s/history" % kind
     url = "%s/%s?%s" % (MC_CHARTS, path, _qs({"symbol": sym, "resolution": RESOLUTION[interval],
                                                "countback": sessions * BARS_A_DAY[interval], "to": now,
                                                "currencyCode": "INR"}))
     return udf_to_chart(_site_json(url, MC_SITE, "Moneycontrol"), ysym, interval, rng, as_of=now)
 
 
-# ---------------------------------------------------------------- TradingView, Google Finance
+# ---------------------------------------------------------------- TradingView
 
 TV_HOST = "data.tradingview.com"
 TV_PATH = "/socket.io/websocket?from=chart%2F&type=chart"
@@ -693,9 +704,6 @@ TV_RES = {"1m": "1", "5m": "5", "15m": "15", "1d": "1D"}
 TV_INDEX = {"^NSEI": "NSE:NIFTY", "^BSESN": "BSE:SENSEX", "^NSEBANK": "NSE:BANKNIFTY", "^CNXIT": "NSE:CNXIT",
             "^CNXAUTO": "NSE:CNXAUTO", "^CNXPHARMA": "NSE:CNXPHARMA", "^CNXFMCG": "NSE:CNXFMCG",
             "^CNXMETAL": "NSE:CNXMETAL", "^INDIAVIX": "NSE:INDIAVIX"}
-GF_QUOTE = "https://www.google.com/finance/quote/"
-GF_INDEX = {"^NSEI": "NIFTY_50:INDEXNSE", "^BSESN": "SENSEX:INDEXBOM", "^NSEBANK": "NIFTY_BANK:INDEXNSE",
-            "^CNXIT": "NIFTY_IT:INDEXNSE", "^INDIAVIX": "INDIA_VIX:INDEXNSE"}
 _tv_connect = None            # tests swap in a fake connection factory
 
 
@@ -891,6 +899,7 @@ class TradingView:
                     continue
                 m, p = msg.get("m"), msg.get("p") or []
                 if m in ("symbol_error", "series_error") and len(p) > 1 and p[1] in (sym_id, ser_id):
+                    self.call("remove_series", [self.cs, ser_id])     # else the session refuses the next one
                     raise MarketError("TradingView has no %s: %s" % (tsym, p[2] if len(p) > 2 else m))
                 if m in ("critical_error", "protocol_error"):
                     raise MarketError("TradingView: %s" % (p[-1] if p else m))
@@ -943,15 +952,48 @@ def price_chart(ysym, rng, interval, now_utc=None, client=None):
         raise MarketError("range %s is not one of %s" % (rng, ", ".join(SESSIONS)))
     errors = []
     if tv_symbol(ysym):
+        tv = None
         try:
-            return tv_chart(ysym, rng, interval, now_utc, client)
+            tv = client or TradingView()
+            doc = tv_chart(ysym, rng, interval, now_utc, tv)
+            if interval != "1d":
+                _official_close(doc, lambda: tv_chart(ysym, "5d", "1d", now_utc, tv), now_utc)
+            return doc
         except (MarketError, OSError, ValueError) as e:
             errors.append(str(e) if isinstance(e, MarketError) else "TradingView: %s" % e)
+        finally:
+            if tv is not None and client is None:
+                tv.close()
     try:
-        return mc_chart(ysym, rng, interval, now_utc)
+        doc = mc_chart(ysym, rng, interval, now_utc)
+        if interval != "1d":
+            _official_close(doc, lambda: mc_chart(ysym, "5d", "1d", now_utc), now_utc)
+        return doc
     except MarketError as e:
         errors.append(str(e))
     raise MarketError("; ".join(errors))
+
+
+def _official_close(doc, daily, now_utc=None):
+    """Intraday bars put the previous close at the last bar of the day before, but NSE's close
+    is an average of the last 30 minutes. Take it from the daily bars instead; live, after
+    the close, the price too. Keeps the bars' figure when the daily bars do not come."""
+    res = doc["chart"]["result"][0]
+    if not res["timestamp"]:
+        return
+    last_day = ist_of_ts(res["timestamp"][-1]).date()
+    try:
+        d = daily()["chart"]["result"][0]
+    except (MarketError, OSError, ValueError):
+        return
+    closes = {ist_of_ts(t).date(): c for t, c in zip(d["timestamp"], d["indicators"]["quote"][0]["close"])
+              if c is not None}
+    before = [k for k in closes if k < last_day]
+    if before:
+        res["meta"]["previousClose"] = closes[max(before)]
+    if now_utc is None and last_day in closes and \
+            to_ist(utc_now()) >= datetime.datetime.combine(last_day, CLOSE):
+        res["meta"]["regularMarketPrice"] = closes[last_day]
 
 
 def price_charts(symbols, rng, interval, pause=PRICE_PAUSE, progress=None):
@@ -989,8 +1031,7 @@ def price_charts(symbols, rng, interval, pause=PRICE_PAUSE, progress=None):
     return data, failed
 
 
-SOURCE_NAMES = {"tradingview": "TradingView", "moneycontrol": "Moneycontrol", "google": "Google Finance",
-                "tickertape": "Tickertape"}
+SOURCE_NAMES = {"tradingview": "TradingView", "moneycontrol": "Moneycontrol", "tickertape": "Tickertape"}
 
 
 def source_label(sources):
@@ -1001,67 +1042,10 @@ def source_label(sources):
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def gf_symbol(ysym):
-    """RELIANCE.NS -> RELIANCE:NSE, 500325.BO -> 500325:BOM, ^NSEI -> NIFTY_50:INDEXNSE."""
-    s = str(ysym).upper()
-    if s.startswith("^"):
-        return GF_INDEX.get(s)
-    return "%s:%s" % (bare(s), "NSE" if exchange_of(s) == "NSE" else "BOM")
-
-
-def _gf_number(text):
-    t = html.unescape(str(text or "")).replace(",", "").replace("₹", "").replace("\u20b9", "").strip()
-    m = re.search(r"-?\d+(?:\.\d+)?", t)
-    return float(m.group(0)) if m else None
-
-
-def parse_google_quote(page, ysym=""):
-    """A Google Finance quote page -> {price, prev_close, time, currency, source}."""
-    m = re.search(r'class="YMlKec fxKbKc"[^>]*>([^<]+)<', page)
-    price = _gf_number(m.group(1)) if m else None
-    if price is None:
-        m = re.search(r'data-last-price="([\d.]+)"', page)
-        price = float(m.group(1)) if m else None
-    if price is None:
-        raise MarketError("Google Finance has no price for %s" % display(ysym))
-    prev = None
-    m = re.search(r'Previous close</div>(.{0,600}?)class="P6K39c"[^>]*>([^<]+)<', page, re.S)
-    if m:
-        prev = _gf_number(m.group(2))
-    cur = re.search(r'data-currency-code="([A-Z]{3})"', page)
-    if cur and cur.group(1) != "INR":
-        raise MarketError("Google Finance's page for %s is in %s, not rupees" % (display(ysym), cur.group(1)))
-    ts = re.search(r'data-last-normal-market-timestamp="(\d{9,11})"', page)
-    return {"price": round(price, 2), "prev_close": round(prev, 2) if prev is not None else None,
-            "time": iso(utc_of(int(ts.group(1)))) if ts else None, "currency": "INR", "source": "google"}
-
-
-def google_quote(ysym):
-    sym = gf_symbol(ysym)
-    if not sym:
-        raise MarketError("no Google Finance name for %s" % display(ysym))
-    headers = {"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml",
-               "Accept-Language": "en-IN,en;q=0.9", "Cookie": "CONSENT=YES+"}
-    url = GF_QUOTE + urllib.parse.quote(sym, safe=":_-") + "?hl=en"
-    try:
-        page = _web_get(url, headers)
-    except urllib.error.HTTPError as e:
-        e.close()
-        raise MarketError("Google Finance answered HTTP %d for %s" % (e.code, display(ysym)))
-    except (urllib.error.URLError, OSError) as e:
-        raise MarketError("Google Finance did not answer: %s" % (getattr(e, "reason", e),))
-    return parse_google_quote(page, ysym)
-
-
-
 def latest_quote(ysym, now_utc=None):
-    """The latest price: Google Finance, then TradingView or Moneycontrol 1-minute bars, then
-    Tickertape. -> ({price, prev_close, time, currency, source}, chart document or None)."""
+    """The latest price: TradingView or Moneycontrol 1-minute bars, then Tickertape.
+    -> ({price, prev_close, time, currency, source}, chart document or None)."""
     errors = []
-    try:
-        return google_quote(ysym), None
-    except MarketError as e:
-        errors.append(str(e))
     try:
         return None, price_chart(ysym, "1d", "1m", now_utc)
     except MarketError as e:
@@ -1082,13 +1066,15 @@ def tt_sid(ysym):
         return TT_INDEX[s]
     if s not in _tt_sids:
         base = bare(s)
+        if BSE_CODE.match(base):
+            raise MarketError("Tickertape has no BSE scrip codes like %s: use the name" % base)
         doc = _site_json("%s/search?%s" % (TT_API, _qs({"text": base, "types": "stock"})), TT_SITE, "Tickertape")
         stocks = ((doc or {}).get("data") or {}).get("stocks") or [] if isinstance(doc, dict) else []
         stocks = [x for x in stocks if isinstance(x, dict) and x.get("sid")]
         exact = [x for x in stocks if str(x.get("ticker") or "").upper() == base]
-        if not (exact or (stocks and not BSE_CODE.match(base))):
+        if not exact:
             raise MarketError("Tickertape found no stock %s" % display(s))
-        _tt_sids[s] = (exact or stocks)[0]["sid"]
+        _tt_sids[s] = exact[0]["sid"]
     return _tt_sids[s]
 
 
@@ -1105,9 +1091,17 @@ def tickertape_quote(ysym):
         price = f_or_none((q or {}).get("lp"))
     if price is None:
         raise MarketError("Tickertape has no price for %s" % display(ysym))
+    exch = str(q.get("exchange") or "").upper()
+    if exch and not str(ysym).startswith("^") and exch != exchange_of(ysym):
+        raise MarketError("Tickertape's price for %s is the %s one" % (display(ysym), exch))
     chg = f_or_none(q.get("change"))
-    prev = round(price - chg, 2) if chg is not None else f_or_none(q.get("close"))
+    prev = f_or_none(q.get("c")) or f_or_none(q.get("close"))
+    if prev is None and chg is not None:
+        prev = round(price - chg, 2)
     when = q.get("date") or q.get("time")
+    ts = f_or_none(q.get("ts"))
+    if not isinstance(when, str) and ts:
+        when = iso(utc_of(int(ts / 1000 if ts > 1e11 else ts)))       # the quotes API sends epoch ms
     return {"price": round(price, 2), "prev_close": prev, "time": when if isinstance(when, str) else None,
             "source": "tickertape"}
 
