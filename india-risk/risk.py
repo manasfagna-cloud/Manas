@@ -677,7 +677,7 @@ def main(argv=None):
         g = p.add_argument_group("limits from chat (beat config.json for this run; 'limits' saves them)")
         for flag, _key, kind, words in LIMITS:
             g.add_argument(flag, metavar="AMOUNT" if kind == "money" else ("HH:MM" if kind == "time" else "N"),
-                           help=words)
+                           help=words.replace("%", "%%"))       # argparse reads a bare % as a format
         g.add_argument("--block", action="append", metavar="SYMBOL", help="add a stock you will not trade (repeatable)")
         g.add_argument("--brokerage-flat", metavar="AMOUNT", help="brokerage a side in rupees (cap)")
         g.add_argument("--brokerage-pct", metavar="PCT", help="brokerage a side as a percent of value")

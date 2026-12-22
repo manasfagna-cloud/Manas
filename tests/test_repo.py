@@ -4,6 +4,8 @@ import filecmp
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 
 from helpers import ROOT, TOOLS
@@ -65,6 +67,22 @@ class Repo(unittest.TestCase):
         with open(os.path.join(ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
             plugin = json.load(fh)
         self.assertEqual(plugin["name"], "day-trader-skill-india")
+
+class EveryHelpPage(unittest.TestCase):
+    """--help on every tool and subcommand: argparse reads a bare % in a help text as a format
+    and crashes, which no other test reaches."""
+
+    def test_help_pages(self):
+        for name, folder in sorted(TOOLS.items()):
+            path = os.path.join(ROOT, folder, {"analyst": "facts"}.get(name, name) + ".py")
+            top = subprocess.run([sys.executable, "-I", path, "--help"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace")
+            self.assertEqual(top.returncode, 0, "%s --help: %s" % (name, top.stderr[-300:]))
+            m = re.search(r"\{([a-z,]+)\}", top.stdout)
+            for sub in (m.group(1).split(",") if m else []):
+                r = subprocess.run([sys.executable, "-I", path, sub, "--help"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace")
+                self.assertEqual(r.returncode, 0, "%s %s --help: %s" % (name, sub, r.stderr[-300:]))
 
 
 if __name__ == "__main__":
