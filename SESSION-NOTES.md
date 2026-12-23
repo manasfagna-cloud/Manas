@@ -22,14 +22,23 @@ Read this and `README.md` before changing anything. It is a summary, not a trans
 
 ## How it is built
 
-- Eight skills: `india-scanner`, `india-alerts`, `india-entry`, `india-exit`,
-  `india-risk`, `india-replay`, `india-news`, `india-analyst`.
+- Nine skills: `india-scanner`, `india-alerts`, `india-entry`, `india-exit`,
+  `india-risk`, `india-replay`, `india-news`, `india-analyst`, `india-paper`.
 - Python standard library only.
 - `common/inmarket.py` is the source of truth. Each skill folder holds a copy.
   Edit the common one, then run `tools/sync_common.py`.
 - Skills write their working files to `trader-india/`.
 - NSE hours are 09:15 to 15:30 IST. The holiday list covers **2026 only**, so the
   2027 holidays need adding.
+- From 3 Aug to 4 Dec 2026 stocks with futures and options stopped normal trading at 15:15
+  (closing auction); from 7 Dec it is 15:30 again. Those days have no 15:15-15:30 stock bars.
+- TradingView without a login is **15 minutes delayed** for NSE (its own `delay: 900` flag).
+- Delays measured 23 Dec 2026, 09:25-09:31 IST (RELIANCE, Nifty): Kite quote about 1-3 s (one sample);
+  Moneycontrol 1-minute bars a few seconds, up to about 20 s; Tickertape about 60 s; TradingView 15 min
+  (no bars for today until about 09:30). `price_chart` tries TradingView first, so live use gets
+  the delayed bars; Moneycontrol first would be faster (not changed yet).
+  But Moneycontrol bars can miss true highs and lows: on 23 Dec SRF's opening high was 2577 there, 2595 on
+  Kite and TradingView; IREDA's range was short at both ends. Do not switch to it without a range check.
 
 ## Where prices come from
 
@@ -100,3 +109,8 @@ Still not checked:
    `Claude <noreply@anthropic.com>` per commit (`git -c user.name=... commit`).
 
 `claude --teleport` listed no sessions for this repo, which is why these notes exist.
+
+## Paper Trader: no plan, no trade (23 Dec 2026, night)
+- `open` now needs `--target` (at least 1.5x the stop distance), `--path` and `--prove-by HH:MM` (out if not in profit then).
+- Brake: 5% below the best balance halves the risk per trade; 10% below stops new trades.
+- The plan, the steady-plan tracker and the pattern and indicator studies are in `trader-india` in the home folder, not in this repo.

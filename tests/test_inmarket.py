@@ -35,7 +35,7 @@ class Calendar(unittest.TestCase):
             ok, why = im.trading_day(datetime.date.fromisoformat(d))
             self.assertFalse(ok, d)
             self.assertIn("NSE holiday", why)
-        self.assertEqual(len([d for d in im.HOLIDAYS if d.startswith("2026")]), 15)
+        self.assertEqual(len([d for d in im.HOLIDAYS if d.startswith("2026")]), 16)
 
     def test_weekends_and_trading_days(self):
         self.assertFalse(im.trading_day(datetime.date(2026, 12, 12))[0])

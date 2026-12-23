@@ -113,12 +113,23 @@ def split_sessions(bars):
     return days
 
 
+# NSE's first closing auction: stocks with futures and options stopped normal trading at 15:15.
+EARLY_END = ("2026-08-03", "2026-12-04")
+
+
 def full_sessions(days, before):
+    """Whole past days. A day that stopped at 15:15 for the closing auction counts too, its last
+    bars held flat at the last traded price."""
     full, short = [], []
     for d in sorted(days):
         if d >= before:
             continue
         s = days[d]
+        if EARLY_END[0] <= str(d) <= EARLY_END[1] and all(i in s for i in range(N - 3)):
+            s = dict(s)
+            for i in range(N - 3, N):
+                c = s[i - 1]["c"]
+                s.setdefault(i, dict(s[i - 1], slot=i, o=c, h=c, l=c, c=c))
         if len(s) == N:
             full.append((d, [s[i] for i in range(N)]))
         else:

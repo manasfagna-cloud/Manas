@@ -76,6 +76,7 @@ CLOSE_MIN = 15 * 60 + 30
 # cross-checked against broker calendars on 2026-12-12). Weekend holidays are left out: the
 # market is shut anyway. BSE follows the same list.
 HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",

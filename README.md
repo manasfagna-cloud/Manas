@@ -1,10 +1,10 @@
 # The Day Trader skill, for Indian stocks
 
-Eight Claude skills for intraday trading on NSE and BSE. They scan charts, follow
+Nine Claude skills for intraday trading on NSE and BSE. They scan charts, follow
 the news and exchange filings, read quarterly results, time
 the entry and the exit, replay a trade 10,000 times before you risk a rupee,
 size it and check it against your limits with Indian charges included, and
-ring price alerts. Everything is in IST, uses the NSE holiday calendar, and
+ring price alerts, and practise on paper before using money. Everything is in IST, uses the NSE holiday calendar, and
 reads free price data for `.NS` / `.BO` symbols.
 
 **Nothing in this pack talks to a broker or places an order.** The tools write
@@ -46,7 +46,7 @@ cp -r day-trader-skill-india/india-* ~/.claude/skills/
 The tools need Python 3.8 or newer and only the standard library. There is
 nothing to pip install, no signup and no API key.
 
-## The eight
+## The nine
 
 | command | job | what it does |
 | --- | --- | --- |
@@ -58,6 +58,7 @@ nothing to pip install, no signup and no API key.
 | `/india-risk` | Risk Manager | Sizes in whole shares so the loss at the stop, charges included, fits your rupee limit. Gives PASS or BLOCK against daily loss, trades a day, the IST entry window, holidays, tick grid, cash, position cap, and no shorts or leverage. Keeps a journal of the trades you took. |
 | `/india-analyst` | Earnings Analyst | Reads the quarterly results each company filed with NSE (XBRL, consolidated by default): revenue, EBITDA margin, profit and EPS against a year earlier, the last four quarters, one-offs, and the next results date. |
 | `/india-alerts` | Price Alerts | Turns the plan into stop, target and flat-by alerts. Adds levels, percent moves, the 09:15 opening bell and the NSE clock. Each alert rings once. Saves quotes for sizing. |
+| `/india-paper` | Paper Trader | Practice trades in stocks and single Nifty option lots on real prices, with charges and spread. It stamps the time itself and fills from the next 1-minute bar, so no hindsight. One shared account and one hard daily loss limit. |
 
 ## How to use it
 

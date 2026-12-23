@@ -20,6 +20,16 @@ def make_plan(case, target="2R"):
 class Replay(ToolCase):
     tool = "replay"
 
+    def test_closing_auction_days_count_as_whole(self):
+        bar = lambda i: {"slot": i, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5}
+        early = {i: bar(i) for i in range(72)}
+        gap = {i: bar(i) for i in range(72) if i != 30}
+        full, short = self.mod.full_sessions(
+            {"2026-07-01": early, "2026-09-01": early, "2026-09-02": gap}, "2026-12-22")
+        self.assertEqual([d for d, _ in full], ["2026-09-01"])
+        self.assertEqual(len(short), 2)
+        self.assertEqual((full[0][1][74]["h"], full[0][1][74]["l"]), (1.5, 1.5))
+
     def setUp(self):
         super().setUp()
         make_plan(self, "1R")

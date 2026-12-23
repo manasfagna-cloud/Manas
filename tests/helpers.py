@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import synth  # noqa: E402
 
 TOOLS = {"scan": "india-scanner", "entry": "india-entry", "exit": "india-exit", "replay": "india-replay",
-         "risk": "india-risk", "alerts": "india-alerts", "news": "india-news", "analyst": "india-analyst"}
+         "risk": "india-risk", "alerts": "india-alerts", "news": "india-news", "analyst": "india-analyst",
+         "paper": "india-paper"}
 
 
 def load(name):
