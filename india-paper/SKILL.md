@@ -38,8 +38,9 @@ python3 "${CLAUDE_SKILL_DIR}/paper.py" checklist RELIANCE --way up --world "US u
 
 - Look each answer up; never guess. `--tested` must match a written test result.
 - Refused: a trade against the market's mood, a "stay flat" trade when the mood is not
-  mixed, a price that has already moved 60% of a usual day's range that way, an idea
-  that failed its tests.
+  mixed, an idea that failed its tests.
+- Warned, not refused: a price that has already moved 60% of a usual day's range that
+  way. Say so to the user before opening the trade.
 - `unproven` (not tested, or no clear result) may risk a quarter of the usual limit.
 - One checklist is good for one trade in that symbol and direction, for 10 minutes.
 

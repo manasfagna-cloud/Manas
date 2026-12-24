@@ -214,13 +214,17 @@ class Paper(ToolCase):
     def test_checklist_refuses_bad_answers(self):
         now = at(10, 0)
         for kw, word in ((dict(mood="bearish"), "bearish"), (dict(mood="bullish", way="down"), "bullish"),
-                         (dict(mood="bearish", way="flat"), "not calm"), (dict(moved="0.9"), "too late"),
-                         (dict(way="down", moved="-0.9"), "too late"), (dict(way="flat", moved="-0.9"), "too late"),
+                         (dict(mood="bearish", way="flat"), "not calm"),
                          (dict(tested="failed"), "failed its tests"), (dict(news="none"), "--news")):
             code, out = self.ask(now, **kw)
             self.assertEqual(code, 2, kw)
             self.assertIn(word, out)
-        self.assertEqual(self.ask(now, way="down", moved="0.9")[0], 0)
+
+    def test_a_long_move_is_a_warning_not_a_refusal(self):
+        for kw, late in ((dict(moved="0.9"), True), (dict(way="down", moved="-0.9"), True),
+                         (dict(way="flat", moved="-0.9"), True), (dict(way="down", moved="0.9"), False)):
+            code, out = self.ask(at(10, 0), **kw)
+            self.assertEqual((code, "may be late" in out), (0, late), kw)
 
     def test_no_trade_without_its_own_fresh_checklist(self):
         self.put("config.json", {"require_checklist": True})

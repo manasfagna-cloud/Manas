@@ -28,7 +28,7 @@ DEFAULTS = {"capital_inr": 10000.0, "max_daily_loss_inr": 2000.0, "max_loss_per_
 BRAKE, HALT = 0.05, 0.10                   # fall from the best balance: half risk, then no new trades
 GATE = 50
 CHECK_MINUTES = 10                         # a checklist is good for one trade, for this long
-MOVED = 0.6                                # share of a usual day's range after which it is too late to join
+MOVED = 0.6                                # share of a usual day's range that earns a "may be late" warning
 UNPROVEN = 0.25                            # an idea that has not passed its tests may risk this share of the limit
 
 
@@ -206,14 +206,15 @@ def checklist(a, now):
     if a.mood != "mixed" and a.way == "flat":
         raise PaperError("the market is %s, not calm: no trade that needs it to stay flat" % a.mood)
     gone = abs(a.moved) if a.way == "flat" else a.moved * (1 if a.way == "up" else -1)
+    late = None
     if gone >= MOVED * a.usual_range:
-        raise PaperError("too late: it has already moved %.1f%% and a usual day's range is %.1f%%" % (gone, a.usual_range))
+        late = "may be late: it has already moved %.1f%% and a usual day's range is %.1f%%" % (gone, a.usual_range)
     if a.tested == "failed":
         raise PaperError("this idea failed its tests: no trade")
     sym = "NIFTY" if a.symbol.upper().startswith("NIFTY") else parse_symbol(a.symbol)[0]
     return {"symbol": sym, "way": a.way, "at": now.replace(microsecond=0).isoformat(), "world": a.world, "mood": a.mood,
             "news": a.news, "moved_pct": a.moved, "usual_range_pct": a.usual_range, "tested": a.tested,
-            "evidence": a.evidence, "risk_share": 1.0 if a.tested == "passed" else UNPROVEN}
+            "evidence": a.evidence, "risk_share": 1.0 if a.tested == "passed" else UNPROVEN, "warning": late}
 
 
 def ticket(folder, sym, way, now):
@@ -424,6 +425,8 @@ def main(argv=None, now=None):
             im.write_json(os.path.join(a.dir, "checklist.json"), t)
             print("Checklist passed for %s going %s, good for %d minutes and one trade. It may risk %d%% of the usual limit."
                   % (t["symbol"], t["way"], CHECK_MINUTES, 100 * t["risk_share"]))
+            if t["warning"]:
+                print("Warning: " + t["warning"])
             return 0
         notes = refresh(book, now) if a.cmd in ("open", "check", "close") else []
         if a.cmd == "open":
