@@ -24,9 +24,12 @@ OPT_SLIP, STOCK_SLIP = 0.25, 0.0002        # a side: rupees of premium; share of
 DEFAULTS = {"capital_inr": 10000.0, "max_daily_loss_inr": 2000.0, "max_loss_per_trade_inr": 100.0,
             "max_option_loss_inr": 500.0, "max_trades_per_day": 3, "max_option_trades_per_day": 2,
             "profit_target_inr": 500.0, "max_position_pct": 50.0, "cash_buffer_pct": 10.0,
-            "min_reward_risk": 1.5}
+            "min_reward_risk": 1.5, "require_checklist": False}
 BRAKE, HALT = 0.05, 0.10                   # fall from the best balance: half risk, then no new trades
 GATE = 50
+CHECK_MINUTES = 10                         # a checklist is good for one trade, for this long
+MOVED = 0.6                                # share of a usual day's range after which it is too late to join
+UNPROVEN = 0.25                            # an idea that has not passed its tests may risk this share of the limit
 
 
 class PaperError(Exception):
@@ -191,6 +194,44 @@ def drawdown(book):
     return 1 - now / best
 
 
+def checklist(a, now):
+    """The questions to answer before a trade. Raises when an answer says no trade."""
+    for name in ("world", "news", "evidence"):
+        if len(getattr(a, name).split()) < 3:
+            raise PaperError("answer --%s in a few real words" % name)
+    if not (a.usual_range > 0 and abs(a.moved) < 100):
+        raise PaperError("--moved and --usual-range are percentages, like -0.9 and 1.0")
+    if (a.mood == "bearish" and a.way == "up") or (a.mood == "bullish" and a.way == "down"):
+        raise PaperError("the market is %s: no trade that needs it to go %s" % (a.mood, a.way))
+    if a.mood != "mixed" and a.way == "flat":
+        raise PaperError("the market is %s, not calm: no trade that needs it to stay flat" % a.mood)
+    gone = abs(a.moved) if a.way == "flat" else a.moved * (1 if a.way == "up" else -1)
+    if gone >= MOVED * a.usual_range:
+        raise PaperError("too late: it has already moved %.1f%% and a usual day's range is %.1f%%" % (gone, a.usual_range))
+    if a.tested == "failed":
+        raise PaperError("this idea failed its tests: no trade")
+    sym = "NIFTY" if a.symbol.upper().startswith("NIFTY") else parse_symbol(a.symbol)[0]
+    return {"symbol": sym, "way": a.way, "at": now.replace(microsecond=0).isoformat(), "world": a.world, "mood": a.mood,
+            "news": a.news, "moved_pct": a.moved, "usual_range_pct": a.usual_range, "tested": a.tested,
+            "evidence": a.evidence, "risk_share": 1.0 if a.tested == "passed" else UNPROVEN}
+
+
+def ticket(folder, sym, way, now):
+    """The unused checklist for this trade, or no trade."""
+    t = im.read_json(os.path.join(folder, "checklist.json"), "checklist", required=False, default=None)
+    sym = "NIFTY" if sym.startswith("NIFTY") else sym
+    if not t or t.get("used") or t["symbol"] != sym or t["way"] != way:
+        raise PaperError("no checklist, no trade: run the checklist for %s going %s first" % (sym, way))
+    age = (now - datetime.datetime.fromisoformat(t["at"])).total_seconds()
+    if not 0 <= age <= CHECK_MINUTES * 60:
+        raise PaperError("the checklist is older than %d minutes: do it again" % CHECK_MINUTES)
+    return t
+
+
+def use_ticket(folder, t):
+    im.write_json(os.path.join(folder, "checklist.json"), dict(t, used=True))
+
+
 def plan(a, cfg, book, now):
     sym, kind, lot, exp = parse_symbol(a.symbol)
     if not im.trading_day(now.date())[0]:
@@ -225,6 +266,11 @@ def plan(a, cfg, book, now):
                          % (gain / risk, cfg["min_reward_risk"]))
     equity = book["start_capital"] + sum(t.get("pnl", 0) for t in book["trades"])
     limit = cfg["max_option_loss_inr"] if kind == "option" else cfg["max_loss_per_trade_inr"]
+    done_check = None
+    if cfg["require_checklist"]:
+        down = a.short or (kind == "option" and OPTION.match(sym).group(3) == "P")
+        done_check = ticket(a.dir, sym, "down" if down else "up", now)
+        limit *= done_check["risk_share"]
     fall = drawdown(book)
     if fall >= HALT:
         raise PaperError("the account is %.0f%% below its best: no new trades until the plan is reviewed" % (100 * fall))
@@ -275,6 +321,9 @@ def plan(a, cfg, book, now):
               stop=a.stop, target=a.target, path=a.path, prove_by=by, setup=a.setup, why=a.why, status="waiting")
     if a.trigger:
         tr["trigger"] = a.price
+    if done_check:
+        tr["checklist"] = done_check
+        use_ticket(a.dir, done_check)
     return tr
 
 
@@ -339,6 +388,16 @@ def main(argv=None, now=None):
     o.add_argument("--setup", required=True, help="short name of the setup, for the score")
     o.add_argument("--why", required=True, help="the reason, in one sentence")
     o.add_argument("--great", action="store_true", help="an exceptional setup after the day's target")
+    k = sub.add_parser("checklist", help="answer the questions that come before a trade")
+    k.add_argument("symbol", help="RELIANCE, or NIFTY for its options and futures")
+    k.add_argument("--way", choices=("up", "down", "flat"), required=True, help="what the trade needs the price to do")
+    k.add_argument("--world", required=True, help="what world markets are doing")
+    k.add_argument("--mood", choices=("bullish", "bearish", "mixed"), required=True, help="stocks up against down")
+    k.add_argument("--news", required=True, help="news, results or events on it")
+    k.add_argument("--moved", type=float, required=True, help="percent moved since yesterday's close, like -0.9")
+    k.add_argument("--usual-range", type=float, required=True, help="percent between high and low on a usual day")
+    k.add_argument("--tested", choices=("passed", "unproven", "failed"), required=True, help="how the idea did in tests")
+    k.add_argument("--evidence", required=True, help="where that test result is")
     c = sub.add_parser("close", help="get out at the next bar")
     c.add_argument("id", type=int)
     sub.add_parser("check", help="fill and close trades from the latest bars, then show the score")
@@ -359,6 +418,12 @@ def main(argv=None, now=None):
             with open(os.path.join(a.dir, "lessons.md"), "a", encoding="utf-8") as fh:
                 fh.write("- %s: %s\n" % (now.date().isoformat(), a.text))
             print("Lesson saved.")
+            return 0
+        if a.cmd == "checklist":
+            t = checklist(a, now)
+            im.write_json(os.path.join(a.dir, "checklist.json"), t)
+            print("Checklist passed for %s going %s, good for %d minutes and one trade. It may risk %d%% of the usual limit."
+                  % (t["symbol"], t["way"], CHECK_MINUTES, 100 * t["risk_share"]))
             return 0
         notes = refresh(book, now) if a.cmd in ("open", "check", "close") else []
         if a.cmd == "open":

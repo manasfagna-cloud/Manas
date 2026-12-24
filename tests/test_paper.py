@@ -204,6 +204,51 @@ class Paper(ToolCase):
         self.assertIn("1 trades, 100% won", out)
         self.assertIn("Gate: 1 of 50", out)
 
+    def ask(self, now, sym="RELIANCE", **kw):
+        d = dict(way="up", world="Asia and US slightly higher", mood="mixed", news="no news found today",
+                 moved="0.2", usual_range="1.5", tested="passed", evidence="see results file one")
+        d.update(kw)
+        argv = [x for k, v in d.items() for x in ("--" + k.replace("_", "-"), v)]
+        return self.go(now, "checklist", sym, *argv)
+
+    def test_checklist_refuses_bad_answers(self):
+        now = at(10, 0)
+        for kw, word in ((dict(mood="bearish"), "bearish"), (dict(mood="bullish", way="down"), "bullish"),
+                         (dict(mood="bearish", way="flat"), "not calm"), (dict(moved="0.9"), "too late"),
+                         (dict(way="down", moved="-0.9"), "too late"), (dict(way="flat", moved="-0.9"), "too late"),
+                         (dict(tested="failed"), "failed its tests"), (dict(news="none"), "--news")):
+            code, out = self.ask(now, **kw)
+            self.assertEqual(code, 2, kw)
+            self.assertIn(word, out)
+        self.assertEqual(self.ask(now, way="down", moved="0.9")[0], 0)
+
+    def test_no_trade_without_its_own_fresh_checklist(self):
+        self.put("config.json", {"require_checklist": True})
+        self.assertIn("no checklist", self.buy(at(10, 0))[1])
+        self.ask(at(10, 0), "INFY")
+        self.assertIn("no checklist", self.buy(at(10, 1))[1])
+        self.ask(at(10, 0), way="down")
+        self.assertIn("no checklist", self.buy(at(10, 1))[1])
+        self.ask(at(10, 0))
+        self.assertIn("older than", self.buy(at(10, 11))[1])
+        self.assertEqual(self.buy(at(10, 5))[0], 0)
+        self.assertEqual(self.trades()[0]["checklist"]["mood"], "mixed")
+        self.assertIn("no checklist", self.buy(at(10, 6), "INFY")[1])
+
+    def test_refused_trade_keeps_the_checklist_and_unproven_idea_risks_a_quarter(self):
+        self.put("config.json", {"require_checklist": True, "capital_inr": 100000})
+        self.ask(at(10, 0), tested="unproven")
+        self.assertEqual(self.buy(at(10, 1), target="1005")[0], 2)
+        self.assertEqual(self.buy(at(10, 2))[0], 0)
+        self.assertLessEqual(self.trades()[0]["planned_loss"], 25)
+
+    def test_option_checklist_follows_put_or_call(self):
+        self.put("config.json", {"require_checklist": True})
+        self.ask(at(10, 0), "NIFTY")
+        self.assertIn("NIFTY going down", self.buy(at(10, 1), OPT, "28", "24", "40")[1])
+        self.ask(at(10, 0), "NIFTY", way="down")
+        self.assertEqual(self.buy(at(10, 1), OPT, "28", "24", "40")[0], 0)
+
     def test_option_charges(self):
         self.assertAlmostEqual(self.mod.option_charges(6500, 6500), 62.51, delta=0.6)
 

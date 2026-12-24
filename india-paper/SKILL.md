@@ -8,7 +8,7 @@ description: >-
   options, protects the day's profit after the target, and keeps a score for
   each setup. Use when the user says "paper trade", "practice trade", "how is
   the paper account doing", or wants to test a setup before using money.
-argument-hint: "[open|check|close|show] [symbol]"
+argument-hint: "[checklist|open|check|close|show] [symbol]"
 ---
 
 # india-paper
@@ -27,6 +27,21 @@ changes it). Limits come from `config.json` there.
 
 `--trigger` arms a breakout: the trade starts only if the price goes through
 `--price` before 14:25 (or before `--prove-by`, if that is earlier).
+
+## Checklist before a trade
+
+With `"require_checklist": true` in `config.json`, `open` refuses a trade until this is answered:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/paper.py" checklist RELIANCE --way up --world "US up, Asia flat" --mood mixed --news "no news found today" --moved 0.3 --usual-range 1.6 --tested unproven --evidence "where the test result is"
+```
+
+- Look each answer up; never guess. `--tested` must match a written test result.
+- Refused: a trade against the market's mood, a "stay flat" trade when the mood is not
+  mixed, a price that has already moved 60% of a usual day's range that way, an idea
+  that failed its tests.
+- `unproven` (not tested, or no clear result) may risk a quarter of the usual limit.
+- One checklist is good for one trade in that symbol and direction, for 10 minutes.
 
 ## Rules it enforces
 
